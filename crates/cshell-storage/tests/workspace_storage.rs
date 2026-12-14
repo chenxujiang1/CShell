@@ -27,6 +27,7 @@ fn document(title: &str) -> WorkspaceDocument {
         tab_id: tab,
         profile_id: Some(ProfileId::new()),
         title: title.into(),
+        local_program: None,
     });
     doc
 }

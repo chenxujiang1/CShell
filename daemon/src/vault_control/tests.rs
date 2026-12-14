@@ -45,7 +45,8 @@ fn native_system_root_vault_reopens_locked_and_unlocks_only_with_the_keychain() 
             let _ = SystemVaultRootKeys::delete(self.0);
         }
     }
-    let directory = tempfile::tempdir().unwrap();
+    let directory =
+        cshell_ipc::PrivateTempDir::new_in(&std::env::temp_dir(), "cshell-vault-test-").unwrap();
     // Surface the precise OS/security error if this isolated fixture cannot be secured.
     cshell_ipc::RuntimePaths::prepare(directory.path().to_owned()).unwrap();
     let path = directory.path().join("system-vault");
@@ -97,7 +98,8 @@ fn native_system_root_vault_reopens_locked_and_unlocks_only_with_the_keychain() 
 
 #[test]
 fn mode_is_readable_while_locked_but_vault_secrets_never_fall_back_to_native() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory =
+        cshell_ipc::PrivateTempDir::new_in(&std::env::temp_dir(), "cshell-vault-test-").unwrap();
     let path = directory.path().join("credentials.vault");
     let controller = VaultController::new(path.clone());
     let mut target = target();
@@ -185,7 +187,8 @@ fn mode_is_readable_while_locked_but_vault_secrets_never_fall_back_to_native() {
 
 #[test]
 fn lock_during_argon2_and_failed_unlock_never_publish_usable_keys() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory =
+        cshell_ipc::PrivateTempDir::new_in(&std::env::temp_dir(), "cshell-vault-test-").unwrap();
     let controller = VaultController::new(directory.path().join("vault"));
     controller
         .create(&password(), generation(&controller))

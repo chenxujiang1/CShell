@@ -95,6 +95,38 @@ pub fn discover_shells() -> Vec<LocalProfile> {
     profiles
 }
 
+/// Resolves a client-selected shell program strictly against shells discovered on this machine.
+pub fn find_discovered_shell(program: &str) -> Option<LocalProfile> {
+    let trimmed = program.trim();
+    if trimmed.is_empty() || trimmed.len() > 4096 || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    let requested = normalize_discovered_path(std::fs::canonicalize(trimmed).ok()?);
+    discover_shells()
+        .into_iter()
+        .find(|shell| shell.program == requested)
+}
+
+#[cfg(windows)]
+fn normalize_discovered_path(path: PathBuf) -> PathBuf {
+    if let Some(raw) = path.to_str() {
+        if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = raw.strip_prefix(r"\\?\")
+            && rest.as_bytes().get(1) == Some(&b':')
+        {
+            return PathBuf::from(rest);
+        }
+    }
+    path
+}
+
+#[cfg(not(windows))]
+fn normalize_discovered_path(path: PathBuf) -> PathBuf {
+    path
+}
+
 fn add(profiles: &mut Vec<LocalProfile>, name: &str, path: PathBuf) {
     if !executable_file(&path) || path.to_str().is_none() {
         return;
@@ -102,6 +134,7 @@ fn add(profiles: &mut Vec<LocalProfile>, name: &str, path: PathBuf) {
     let Ok(path) = std::fs::canonicalize(path) else {
         return;
     };
+    let path = normalize_discovered_path(path);
     if path.to_str().is_none() || profiles.iter().any(|profile| profile.program == path) {
         return;
     }
@@ -143,11 +176,23 @@ mod tests {
         let shells = super::discover_shells();
         assert!(!shells.is_empty());
         let mut paths = std::collections::BTreeSet::new();
-        for shell in shells {
+        for shell in &shells {
             assert!(super::executable_file(&shell.program));
             assert_eq!(shell.cwd_policy, crate::WorkingDirectoryPolicy::Home);
             assert!(shell.program.is_absolute());
-            assert!(paths.insert(shell.program));
+            #[cfg(windows)]
+            assert!(
+                !shell.program.to_string_lossy().starts_with(r"\\?\"),
+                "discovered Windows shell path should omit verbatim prefix: {:?}",
+                shell.program
+            );
+            assert!(paths.insert(shell.program.clone()));
+            let Some(program) = shell.program.to_str() else {
+                panic!("discovered shell path should be UTF-8");
+            };
+            assert_eq!(super::find_discovered_shell(program), Some(shell.clone()));
         }
+        assert!(super::find_discovered_shell("").is_none());
+        assert!(super::find_discovered_shell("not-a-discovered-shell-executable").is_none());
     }
 }

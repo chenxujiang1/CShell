@@ -48,12 +48,28 @@ mod platform {
     #[derive(Clone, Debug)]
     pub struct LocalListener {
         name: String,
+        initial: std::sync::Arc<std::sync::Mutex<Option<NamedPipeServer>>>,
     }
 
     pub type LocalStream = NamedPipeServer;
     pub type ClientStream = NamedPipeClient;
 
     impl LocalListener {
+        fn create_instance(name: &str, first: bool) -> io::Result<NamedPipeServer> {
+            // Keep this explicit even though Tokio currently defaults to rejecting
+            // remote clients; an IPC dependency update must not silently expose the
+            // daemon over the network redirector.
+            let mut options = ServerOptions::new();
+            options.reject_remote_clients(true);
+            if first {
+                options.first_pipe_instance(true);
+            }
+            let mut security = PrivateSecurityDescriptor::current_user(false)?;
+            let server = security.create_named_pipe(&options, name)?;
+            validate_named_pipe(&server)?;
+            Ok(server)
+        }
+
         pub fn bind(name: impl Into<String>) -> io::Result<Self> {
             let name = name.into();
             if !name.starts_with(r"\\.\pipe\cshell-") {
@@ -62,20 +78,24 @@ mod platform {
                     "CShell pipe name must use the per-user prefix",
                 ));
             }
-            Ok(Self { name })
+            let first = Self::create_instance(&name, true)?;
+            Ok(Self {
+                name,
+                initial: std::sync::Arc::new(std::sync::Mutex::new(Some(first))),
+            })
         }
 
         pub async fn accept(&self) -> io::Result<LocalStream> {
-            // Keep this explicit even though Tokio currently defaults to rejecting
-            // remote clients; an IPC dependency update must not silently expose the
-            // daemon over the network redirector.
-            let mut options = ServerOptions::new();
-            options.reject_remote_clients(true);
             let server = {
-                let mut security = PrivateSecurityDescriptor::current_user(false)?;
-                let server = security.create_named_pipe(&options, &self.name)?;
-                validate_named_pipe(&server)?;
-                server
+                let pending = self
+                    .initial
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                match pending {
+                    Some(server) => server,
+                    None => Self::create_instance(&self.name, false)?,
+                }
             };
             server.connect().await?;
             Ok(server)

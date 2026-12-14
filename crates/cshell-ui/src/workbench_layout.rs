@@ -7,6 +7,8 @@ pub struct Layout {
     pub sidebar_hidden: bool,
     pub sidebar_width: Option<f32>,
     pub toolbar_hidden: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preferred_local_shell: Option<String>,
 }
 impl Layout {
     pub fn capture(model: &WorkbenchViewModel) -> Self {
@@ -14,6 +16,7 @@ impl Layout {
             sidebar_hidden: model.sidebar_hidden,
             sidebar_width: model.sidebar_width,
             toolbar_hidden: model.toolbar_hidden,
+            preferred_local_shell: model.preferred_local_shell.clone(),
         }
         .normalized()
     }
@@ -22,6 +25,11 @@ impl Layout {
             .sidebar_width
             .filter(|w| w.is_finite())
             .map(|w| w.clamp(120.0, 720.0));
+        self.preferred_local_shell = self.preferred_local_shell.and_then(|value| {
+            let trimmed = value.trim();
+            (!trimmed.is_empty() && trimmed.len() <= 4096 && !trimmed.chars().any(char::is_control))
+                .then(|| trimmed.to_owned())
+        });
         self
     }
     pub fn apply(&self, model: &mut WorkbenchViewModel) {
@@ -29,6 +37,7 @@ impl Layout {
         model.sidebar_hidden = value.sidebar_hidden;
         model.sidebar_width = value.sidebar_width;
         model.toolbar_hidden = value.toolbar_hidden;
+        model.preferred_local_shell = value.preferred_local_shell;
     }
     pub fn draw(&mut self, ui: &mut egui::Ui) {
         ui.strong("工作台布局");
@@ -42,7 +51,9 @@ impl Layout {
         }
         ui.horizontal_wrapped(|ui| {
             if ui.button("标准布局").clicked() {
-                *self = Self::default();
+                self.sidebar_hidden = false;
+                self.toolbar_hidden = false;
+                self.sidebar_width = None;
             }
             if ui.button("专注终端").clicked() {
                 self.sidebar_hidden = true;

@@ -19,7 +19,9 @@ fn quote(dialect: TaskShellDialect, value: &str) -> Result<String, TaskError> {
     Ok(match dialect {
         TaskShellDialect::Posix => format!("'{}'", value.replace('\'', "'\\''")),
         TaskShellDialect::PowerShell => format!("'{}'", value.replace('\'', "''")),
-        TaskShellDialect::Cmd if cmd_value(value) => format!("\"{value}\""),
+        TaskShellDialect::Cmd if cmd_value(value) && !value.ends_with('\\') => {
+            format!("\"{value}\"")
+        }
         TaskShellDialect::Cmd => return Err(TaskError::UnsafeCmdValue),
     })
 }
@@ -178,7 +180,18 @@ pub(super) fn compile(definition: &TaskDefinition) -> Result<Vec<String>, TaskEr
             }
             RemoteShellProfile::Cmd => return Err(TaskError::UnsafeCmdValue),
             RemoteShellProfile::Custom { launcher, .. } => {
-                let command = launcher.replace("{script}", &quote(dialect, &script)?);
+                let rendered_script = if dialect == TaskShellDialect::Cmd {
+                    if script.contains(['\r', '\n']) {
+                        return Err(TaskError::UnsafeCmdValue);
+                    }
+                    match &step.command {
+                        TaskCommand::Invocation { .. } => format!("\"{script}\""),
+                        TaskCommand::Script { .. } => quote(dialect, &script)?,
+                    }
+                } else {
+                    quote(dialect, &script)?
+                };
+                let command = launcher.replace("{script}", &rendered_script);
                 if dialect == TaskShellDialect::Cmd && !definition.environment.is_empty() {
                     cmd_with_environment(&command, definition)?
                 } else {
@@ -203,7 +216,15 @@ mod tests {
         assert_eq!(quote(TaskShellDialect::Posix, "a'b;$x")?, "'a'\\''b;$x'");
         assert_eq!(quote(TaskShellDialect::PowerShell, "a'b;$x")?, "'a''b;$x'");
         assert_eq!(quote(TaskShellDialect::Cmd, "C:\\a b")?, "\"C:\\a b\"");
-        for value in ["%PATH%", "!value!", "a&b", "a\"b", "a\nb", "a^b"] {
+        for value in [
+            "%PATH%",
+            "!value!",
+            "a&b",
+            "a\"b",
+            "a\nb",
+            "a^b",
+            "C:\\dir\\",
+        ] {
             assert_eq!(
                 quote(TaskShellDialect::Cmd, value),
                 Err(TaskError::UnsafeCmdValue)
@@ -212,6 +233,46 @@ mod tests {
         assert_eq!(encoded_powershell("A"), "QQA=");
         assert_eq!(encoded_powershell("AB"), "QQBCAA==");
         assert_eq!(encoded_powershell("\u{1f600}"), "PdgA3g==");
+        Ok(())
+    }
+
+    #[test]
+    fn custom_cmd_launcher_compiles_invocation_and_rejects_trailing_backslash()
+    -> Result<(), TaskError> {
+        let mut definition = TaskDefinition {
+            id: TaskId::new(),
+            name: "custom-cmd".into(),
+            shell: RemoteShellProfile::Custom {
+                dialect: TaskShellDialect::Cmd,
+                launcher: "mycmd.exe /D /V:OFF /S /C {script}".into(),
+            },
+            steps: vec![TaskStep {
+                name: "run".into(),
+                command: TaskCommand::Invocation {
+                    program: "C:\\Tools\\echo.exe".into(),
+                    arguments: vec![TaskArgument::Literal {
+                        text: "hello world".into(),
+                    }],
+                },
+                success_codes: std::collections::BTreeSet::from([0]),
+                idempotent: true,
+            }],
+            variables: std::collections::BTreeMap::new(),
+            environment: std::collections::BTreeMap::new(),
+            policy: TaskPolicy::default(),
+        };
+        let compiled = compile(&definition)?;
+        assert_eq!(
+            compiled,
+            vec!["mycmd.exe /D /V:OFF /S /C \"\"C:\\Tools\\echo.exe\" \"hello world\"\""]
+        );
+        definition.steps[0].command = TaskCommand::Invocation {
+            program: "echo".into(),
+            arguments: vec![TaskArgument::Literal {
+                text: "C:\\dir\\".into(),
+            }],
+        };
+        assert_eq!(compile(&definition), Err(TaskError::UnsafeCmdValue));
         Ok(())
     }
 }

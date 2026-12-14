@@ -278,6 +278,11 @@ impl GridCell for Cell {
             ..Cell::default()
         };
     }
+
+    #[inline]
+    fn extra_memory_bytes(&self) -> usize {
+        Cell::extra_memory_bytes(self)
+    }
 }
 
 impl From<Color> for Cell {

@@ -33,6 +33,7 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
 
         // Restore template cell.
         self.cursor.template = template;
+        self.history_bytes_cache = None;
     }
 
     /// Add lines to the visible area.
@@ -57,7 +58,11 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
         // Move existing lines up for every line that couldn't be pulled from history.
         if from_history != lines_added {
             let delta = lines_added - from_history;
+            let history_offset = self.history_offset;
             self.scroll_up(&(Line(0)..Line(target as i32)), delta);
+            // Rotating newly added blank rows past the top of the viewport does
+            // not evict retained scrollback history.
+            self.history_offset = history_offset;
         }
 
         // Move cursor down for every line pulled from history.

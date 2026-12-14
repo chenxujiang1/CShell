@@ -188,6 +188,7 @@ impl ProfileIpcService {
         let retained = (operation == Op::PreviewPackage).then(|| bytes.clone());
         let (package, derivation) = tokio::task::spawn_blocking(move || {
             let package = CredentialPackage::open(&bytes, &password)?;
+            validate_package_private_keys(&package)?;
             Ok::<_, VaultError>((package, derivation))
         })
         .await
@@ -369,6 +370,26 @@ fn export_context(
         profiles,
     })
 }
+fn validate_package_private_keys(package: &CredentialPackage) -> Result<(), VaultError> {
+    for record in package
+        .records()
+        .iter()
+        .filter(|r| r.reference.kind == Kind::PrivateKey)
+    {
+        let source_id = ProfileId::from_bytes(record.reference.profile_id);
+        let encoded =
+            std::str::from_utf8(record.secret.expose()).map_err(|_| VaultError::InvalidInput)?;
+        let phrase = package
+            .records()
+            .iter()
+            .find(|r| r.reference == reference(source_id, Kind::KeyPassphrase))
+            .map(|r| std::str::from_utf8(r.secret.expose()).map_err(|_| VaultError::InvalidInput))
+            .transpose()?;
+        cshell_ssh::SshPrivateKey::decode_private_key(encoded, phrase)
+            .map_err(|_| VaultError::InvalidInput)?;
+    }
+    Ok(())
+}
 fn prepare(
     package: &CredentialPackage,
     snapshot: &CatalogSnapshot,
@@ -460,22 +481,6 @@ fn prepare_records(
         };
         if !valid_kind {
             return Err(VaultError::InvalidInput);
-        }
-        if record.reference.kind == Kind::PrivateKey {
-            let encoded = Zeroizing::new(
-                std::str::from_utf8(record.secret.expose())
-                    .map_err(|_| VaultError::InvalidInput)?
-                    .to_owned(),
-            );
-            let phrase = credentials
-                .iter()
-                .find(|r| r.reference == reference(source_id, Kind::KeyPassphrase))
-                .map(|r| {
-                    std::str::from_utf8(r.secret.expose()).map_err(|_| VaultError::InvalidInput)
-                })
-                .transpose()?;
-            cshell_ssh::SshPrivateKey::decode_private_key(&encoded, phrase)
-                .map_err(|_| VaultError::InvalidInput)?;
         }
         records.push(CredentialPackageRecord::new(
             reference(id, record.reference.kind),

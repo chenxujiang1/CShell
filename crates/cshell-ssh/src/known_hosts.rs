@@ -239,7 +239,7 @@ impl KnownHostsVerifier {
                 || certificate.is_some_and(|cert| key.key_data() == cert.signature_key())
         }) || self.entries.iter().any(|entry| {
             entry.marker == Some(Marker::Revoked)
-                && (entry.key == raw
+                && (entry.key.key_data() == raw.key_data()
                     || certificate.is_some_and(|cert| entry.key.key_data() == cert.signature_key()))
         }) {
             return HostKeyCheck::Revoked;
@@ -283,15 +283,11 @@ impl KnownHostsVerifier {
         if self
             .entries
             .iter()
-            .any(|entry| entry.marker.is_none() && entry.key == raw)
+            .any(|entry| entry.marker.is_none() && entry.key.key_data() == raw.key_data())
         {
             return HostKeyCheck::Trusted;
         }
-        if self
-            .entries
-            .iter()
-            .any(|entry| entry.marker.is_none() && entry.key.algorithm() == raw.algorithm())
-        {
+        if self.entries.iter().any(|entry| entry.marker.is_none()) {
             HostKeyCheck::Changed
         } else {
             HostKeyCheck::Unknown
@@ -311,9 +307,10 @@ pub fn import_confirmed_host_key(
     profile_id: &str,
 ) -> Result<(), String> {
     if host.is_empty()
+        || host.starts_with('@')
         || host
             .chars()
-            .any(|ch| ch.is_whitespace() || "#,*!?|".contains(ch))
+            .any(|ch| ch.is_whitespace() || ch.is_control() || "#,*!?|".contains(ch))
         || profile_id.is_empty()
         || !profile_id
             .chars()
@@ -321,9 +318,10 @@ pub fn import_confirmed_host_key(
     {
         return Err("invalid host or Profile identifier for known_hosts".into());
     }
-    let key = public_key_line
+    let mut key = public_key_line
         .parse::<PublicKey>()
         .map_err(|error| error.to_string())?;
+    key.set_comment("");
     let canonical_key = key.to_openssh().map_err(|error| error.to_string())?;
     let actual_fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
     if confirmed_fingerprint != actual_fingerprint {
@@ -658,6 +656,53 @@ mod tests {
                 .unwrap()
                 .check(&certificate),
             HostKeyCheck::Revoked
+        );
+    }
+
+    #[test]
+    fn algorithm_switch_reports_changed_and_import_rejects_marker_or_control_hosts() {
+        let ed_entry = format!("example.com {KEY_ONE}\n");
+        let ecdsa = PrivateKey::random(
+            &mut rng(),
+            Algorithm::Ecdsa {
+                curve: ssh_key::EcdsaCurve::NistP256,
+            },
+        )
+        .unwrap();
+        let verifier = KnownHostsVerifier::parse(&ed_entry, "example.com", 22).unwrap();
+        assert_eq!(
+            verifier.check(&PublicKeyOrCertificate::from(ecdsa.public_key().clone())),
+            HostKeyCheck::Changed
+        );
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("known_hosts");
+        let fp = KEY_ONE
+            .parse::<PublicKey>()
+            .unwrap()
+            .fingerprint(HashAlg::Sha256)
+            .to_string();
+        assert!(
+            import_confirmed_host_key(
+                &path,
+                "@revoked",
+                22,
+                KEY_ONE,
+                &fp,
+                "11111111-1111-1111-1111-111111111111"
+            )
+            .is_err()
+        );
+        assert!(
+            import_confirmed_host_key(
+                &path,
+                "example.com\x00",
+                22,
+                KEY_ONE,
+                &fp,
+                "11111111-1111-1111-1111-111111111111"
+            )
+            .is_err()
         );
     }
 }

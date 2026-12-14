@@ -5,6 +5,31 @@ use cshell_ipc::{
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
+#[test]
+fn explicit_endpoint_rejects_non_ascii_hex_configuration() -> std::io::Result<()> {
+    for (name, bytes) in [
+        ("CSHELL_INSTANCE_TOKEN_HEX", 32),
+        ("CSHELL_DAEMON_INSTANCE_ID_HEX", 16),
+    ] {
+        let malformed = format!("aé{}", "0".repeat(bytes * 2 - 3));
+        let output = Command::new(env!("CARGO_BIN_EXE_cshelld"))
+            .env("CSHELL_IPC_ENDPOINT", "unused-test-endpoint")
+            .env_remove("CSHELL_JOURNAL_ROOT")
+            .env("CSHELL_INSTANCE_TOKEN_HEX", "00".repeat(32))
+            .env("CSHELL_DAEMON_INSTANCE_ID_HEX", "00".repeat(16))
+            .env(name, malformed)
+            .env("RUST_LOG", "off")
+            .output()?;
+        assert!(!output.status.success());
+        let detail = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            detail.contains(&format!("{name} contains invalid hexadecimal data")),
+            "unexpected startup error: {detail}"
+        );
+    }
+    Ok(())
+}
+
 #[derive(Debug)]
 struct ChildGuard(Child);
 

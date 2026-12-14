@@ -200,7 +200,7 @@ impl MixedStatusPage {
                 address: host.address.clone(),
                 port: host.port,
                 children: snapshot.data.children[index].clone(),
-                run: row,
+                run: row.for_v1_ipc(),
             });
         }
         let value = Self {

@@ -280,7 +280,7 @@ impl SshPrivateKey {
         let key = if encoded.starts_with("-----BEGIN RSA PRIVATE KEY-----") {
             legacy_pem::decode(encoded, passphrase)?
         } else {
-            russh::keys::decode_secret_key(encoded, passphrase).map_err(SshError::PrivateKey)?
+            managed_keys::decode_pem_private_key(encoded, passphrase)?
         };
         let rsa = if key.algorithm().is_rsa() {
             Some(rsa_signer::RsaSigningKey::from_key(&key)?)
@@ -629,6 +629,8 @@ pub enum SshError {
     CredentialUnavailable(String),
     #[error("private key decoder worker unavailable")]
     KeyDecodeWorker,
+    #[error("private key derivation parameters exceed the supported resource limits")]
+    KeyDerivationLimit,
     #[error(transparent)]
     Ppk(ppk::PpkError),
     #[error("terminal type is invalid")]

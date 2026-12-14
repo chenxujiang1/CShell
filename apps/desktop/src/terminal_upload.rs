@@ -341,6 +341,7 @@ impl Panel {
         }
         self.open = true;
     }
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn drop_target(
         &mut self,
         ui: &mut egui::Ui,
@@ -350,9 +351,23 @@ impl Panel {
         blocked: bool,
         verification: Option<cshell_domain::SftpVerification>,
     ) {
+        self.drop_target_with_pointer(ui, rect, target, config, blocked, verification, None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn drop_target_with_pointer(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: egui::Rect,
+        target: Option<(SessionId, Option<&str>)>,
+        config: Option<&DesktopConnectionConfig>,
+        blocked: bool,
+        verification: Option<cshell_domain::SftpVerification>,
+        pointer_override: Option<egui::Pos2>,
+    ) {
         let context = ui.ctx().clone();
-        let over = context
-            .pointer_latest_pos()
+        let over = pointer_override
+            .or_else(|| context.pointer_latest_pos())
             .is_some_and(|p| rect.contains(p) && context.layer_id_at(p) == Some(ui.layer_id()));
         let hovering = context.input(|i| !i.raw.hovered_files.is_empty());
         if hovering && over {
@@ -393,38 +408,53 @@ impl Panel {
         }
         let dropped = context.input(|i| i.raw.dropped_files.clone());
         if over && !dropped.is_empty() {
-            if blocked || target.is_none() || config.is_none() {
-                self.error = Some("当前不是可上传的 SSH 终端，文件未发送".into());
-                self.open = true;
-                return;
-            }
-            if dropped.len() > 128 {
-                self.error = Some("一次最多拖入 128 个文件或文件夹".into());
-                self.open = true;
-                return;
-            }
-            let paths = dropped
-                .iter()
-                .map(|f| {
-                    f.path()
-                        .to_str()
-                        .map(str::to_owned)
-                        .ok_or("文件路径不是有效 Unicode")
-                })
-                .collect::<Result<Vec<_>, _>>();
-            match paths {
-                Ok(paths) => {
-                    let settings = zmodem_settings::load();
-                    let mode = verification.unwrap_or(settings.sftp_verification);
-                    self.error = None;
-                    if let (Some(config), Some(target)) = (config, target) {
-                        self.upload(config, target, paths, settings, mode);
-                    }
+            let paths: Vec<std::path::PathBuf> =
+                dropped.iter().map(|f| f.path().to_path_buf()).collect();
+            self.submit_paths(&paths, target, config, blocked, verification);
+        }
+    }
+
+    pub fn submit_paths(
+        &mut self,
+        dropped: &[std::path::PathBuf],
+        target: Option<(SessionId, Option<&str>)>,
+        config: Option<&DesktopConnectionConfig>,
+        blocked: bool,
+        verification: Option<cshell_domain::SftpVerification>,
+    ) {
+        if dropped.is_empty() {
+            return;
+        }
+        if blocked || target.is_none() || config.is_none() {
+            self.error = Some("当前不是可上传的 SSH 终端，文件未发送".into());
+            self.open = true;
+            return;
+        }
+        if dropped.len() > 128 {
+            self.error = Some("一次最多拖入 128 个文件或文件夹".into());
+            self.open = true;
+            return;
+        }
+        let paths = dropped
+            .iter()
+            .map(|p| {
+                p.to_str()
+                    .map(str::to_owned)
+                    .ok_or("文件路径不是有效 Unicode")
+            })
+            .collect::<Result<Vec<_>, _>>();
+        match paths {
+            Ok(paths) => {
+                let settings = zmodem_settings::load();
+                let mode = verification.unwrap_or(settings.sftp_verification);
+                self.error = None;
+                if let (Some(config), Some(target)) = (config, target) {
+                    self.upload(config, target, paths, settings, mode);
                 }
-                Err(e) => {
-                    self.error = Some(e.into());
-                    self.open = true;
-                }
+            }
+            Err(e) => {
+                self.error = Some(e.into());
+                self.open = true;
             }
         }
     }

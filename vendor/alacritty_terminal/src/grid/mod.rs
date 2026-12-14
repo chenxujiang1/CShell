@@ -28,6 +28,11 @@ pub trait GridCell: Sized {
 
     fn flags(&self) -> &Flags;
     fn flags_mut(&mut self) -> &mut Flags;
+
+    #[inline]
+    fn extra_memory_bytes(&self) -> usize {
+        0
+    }
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -137,6 +142,8 @@ pub struct Grid<T> {
     max_scroll_limit: usize,
     #[cfg_attr(feature = "serde", serde(skip))]
     history_offset: u64,
+    #[cfg_attr(feature = "serde", serde(skip))]
+    history_bytes_cache: Option<usize>,
 }
 
 impl<T: GridCell + Default + PartialEq> Grid<T> {
@@ -145,6 +152,7 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
             raw: Storage::with_capacity(lines, columns),
             max_scroll_limit,
             history_offset: 0,
+            history_bytes_cache: Some(0),
             display_offset: 0,
             saved_cursor: Cursor::default(),
             cursor: Cursor::default(),
@@ -161,6 +169,7 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
                 .history_offset
                 .saturating_add((current_history_size - history_size) as u64);
             self.raw.shrink_lines(current_history_size - history_size);
+            self.history_bytes_cache = None;
         }
         self.display_offset = min(self.display_offset, history_size);
         self.max_scroll_limit = history_size;
@@ -195,6 +204,7 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
         if count != 0 {
             self.raw.shrink_lines(min(count, self.history_size()));
             self.display_offset = min(self.display_offset, self.history_size());
+            self.history_bytes_cache = None;
         }
     }
 
@@ -281,6 +291,35 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
 
         // Only rotate the entire history if the active region starts at the top.
         if region.start == 0 {
+            if self.max_scroll_limit == 0 {
+                self.history_bytes_cache = Some(0);
+            } else if region.end == Line(self.lines as i32)
+                && positions <= self.max_scroll_limit
+                && positions < self.lines
+            {
+                if let Some(cached) = self.history_bytes_cache {
+                    let old_history = self.history_size();
+                    let retained = min(positions, self.max_scroll_limit - old_history);
+                    let evicted = positions - retained;
+                    let evicted_bytes: usize = (0..evicted)
+                        .map(|index| {
+                            self.raw[Line(index as i32 - old_history as i32)]
+                                .retained_memory_bytes()
+                        })
+                        .sum();
+                    let entering_bytes: usize = (0..positions)
+                        .map(|index| self.raw[Line(index as i32)].retained_memory_bytes())
+                        .sum();
+                    self.history_bytes_cache = Some(
+                        cached
+                            .saturating_sub(evicted_bytes)
+                            .saturating_add(entering_bytes),
+                    );
+                }
+            } else {
+                self.history_bytes_cache = None;
+            }
+
             // Create scrollback for the new lines.
             self.increase_scroll_limit(positions);
 
@@ -397,6 +436,7 @@ impl<T> Grid<T> {
             .history_offset
             .saturating_add(self.history_size() as u64);
         self.raw.shrink_lines(self.history_size());
+        self.history_bytes_cache = Some(0);
 
         // Reset display offset.
         self.display_offset = 0;
@@ -414,6 +454,7 @@ impl<T> Grid<T> {
         // Initialize everything with empty new lines.
         self.raw
             .initialize(self.max_scroll_limit - self.history_size(), self.columns);
+        self.history_bytes_cache = None;
     }
 
     /// This is used only for truncating before saving ref-tests.
@@ -485,6 +526,9 @@ impl<T> Index<Line> for Grid<T> {
 impl<T> IndexMut<Line> for Grid<T> {
     #[inline]
     fn index_mut(&mut self, index: Line) -> &mut Row<T> {
+        if index.0 < 0 {
+            self.history_bytes_cache = None;
+        }
         &mut self.raw[index]
     }
 }
@@ -692,42 +736,114 @@ impl Grid<crate::term::cell::Cell> {
         self.history_offset
     }
 
+    pub fn recomputed_history_bytes(&self) -> usize {
+        use crate::term::cell::Cell;
+        use std::mem::size_of;
+        let history = self.history_size();
+        let data_bytes: usize = (0..history)
+            .map(|index| self.raw[Line(index as i32 - history as i32)].retained_memory_bytes())
+            .sum();
+        let header_bytes = self
+            .raw
+            .allocated_rows()
+            .saturating_sub(self.screen_lines())
+            * size_of::<Row<Cell>>();
+        data_bytes
+            .saturating_add(self.raw.spare_memory_bytes())
+            .saturating_add(header_bytes)
+    }
+
     pub fn limit_history_bytes(&mut self, limit: usize) -> usize {
         use crate::term::cell::Cell;
         use std::mem::size_of;
-        self.raw.truncate();
         let history = self.history_size();
-        let mut data_bytes = (0..history)
-            .map(|index| self.raw[Line(index as i32 - history as i32)].retained_memory_bytes())
-            .sum::<usize>();
-        let mut bytes = data_bytes
-            + self
-                .raw
-                .allocated_rows()
-                .saturating_sub(self.screen_lines())
-                * size_of::<Row<Cell>>();
+        if history == 0 {
+            self.history_bytes_cache = Some(0);
+            if self.raw.allocated_rows() > self.screen_lines() {
+                self.raw.release_cache();
+            }
+            return 0;
+        }
+        let mut data_bytes = match self.history_bytes_cache {
+            Some(cached) => cached,
+            None => {
+                let sum = (0..history)
+                    .map(|index| {
+                        self.raw[Line(index as i32 - history as i32)].retained_memory_bytes()
+                    })
+                    .sum::<usize>();
+                self.history_bytes_cache = Some(sum);
+                sum
+            }
+        };
+        let screen_lines = self.screen_lines();
+        let header_bytes = |raw: &Storage<Cell>| {
+            raw.allocated_rows().saturating_sub(screen_lines) * size_of::<Row<Cell>>()
+        };
+        let mut total_bytes = data_bytes
+            .saturating_add(self.raw.spare_memory_bytes())
+            .saturating_add(header_bytes(&self.raw));
+        if total_bytes <= limit {
+            return total_bytes;
+        }
+        if self.raw.spare_len() > 0 {
+            self.raw.truncate();
+            total_bytes = data_bytes.saturating_add(header_bytes(&self.raw));
+            if total_bytes <= limit {
+                return total_bytes;
+            }
+        }
+        if self.raw.allocated_rows() > self.raw.len() {
+            self.raw.release_cache();
+            total_bytes = data_bytes.saturating_add(header_bytes(&self.raw));
+            if total_bytes <= limit {
+                return total_bytes;
+            }
+        }
         let mut remove = 0;
-        while bytes > limit && remove < history {
+        while total_bytes > limit && remove < history {
             let cost = self.raw[Line(remove as i32 - history as i32)].retained_memory_bytes();
             data_bytes = data_bytes.saturating_sub(cost);
-            bytes = bytes.saturating_sub(cost + size_of::<Row<Cell>>());
+            total_bytes = total_bytes.saturating_sub(cost + size_of::<Row<Cell>>());
             remove += 1;
         }
         if remove > 0 {
             self.history_offset = self.history_offset.saturating_add(remove as u64);
             self.raw.shrink_lines(remove);
             self.display_offset = self.display_offset.min(self.history_size());
-            self.raw.release_cache();
+            self.history_bytes_cache = Some(data_bytes);
+            if self.history_size() == 0 {
+                self.raw.release_cache();
+                return 0;
+            }
+            total_bytes = data_bytes
+                .saturating_add(self.raw.spare_memory_bytes())
+                .saturating_add(header_bytes(&self.raw));
         }
-        if self.history_size() == 0 {
+        if total_bytes > limit {
             self.raw.release_cache();
-            return 0;
+            total_bytes = data_bytes.saturating_add(header_bytes(&self.raw));
+            let remaining = self.history_size();
+            let mut extra_remove = 0;
+            while total_bytes > limit && extra_remove < remaining {
+                let cost =
+                    self.raw[Line(extra_remove as i32 - remaining as i32)].retained_memory_bytes();
+                data_bytes = data_bytes.saturating_sub(cost);
+                total_bytes = total_bytes.saturating_sub(cost + size_of::<Row<Cell>>());
+                extra_remove += 1;
+            }
+            if extra_remove > 0 {
+                self.history_offset = self.history_offset.saturating_add(extra_remove as u64);
+                self.raw.shrink_lines(extra_remove);
+                self.display_offset = self.display_offset.min(self.history_size());
+                self.history_bytes_cache = Some(data_bytes);
+                self.raw.release_cache();
+                if self.history_size() == 0 {
+                    return 0;
+                }
+                total_bytes = data_bytes.saturating_add(header_bytes(&self.raw));
+            }
         }
-        data_bytes
-            + self
-                .raw
-                .allocated_rows()
-                .saturating_sub(self.screen_lines())
-                * size_of::<Row<Cell>>()
+        total_bytes
     }
 }

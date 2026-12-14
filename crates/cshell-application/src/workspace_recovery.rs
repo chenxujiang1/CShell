@@ -73,10 +73,11 @@ impl WorkspaceRestorePlan {
             .bindings
             .iter()
             .filter(|target| {
-                before
-                    .bindings
-                    .iter()
-                    .any(|old| old.tab_id == target.tab_id && old.profile_id == target.profile_id)
+                before.bindings.iter().any(|old| {
+                    old.tab_id == target.tab_id
+                        && old.profile_id == target.profile_id
+                        && old.local_program == target.local_program
+                })
             })
             .map(|b| b.tab_id)
             .collect::<BTreeSet<_>>();
@@ -248,4 +249,32 @@ pub fn detach_workspace_group(
     });
     validate_restorable_workspace(&target)?;
     Ok((target, id, tabs))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restore_plan_detaches_local_tab_when_local_program_changes() {
+        let mut before = WorkspaceDocument::default();
+        let tab = TabId::new();
+        before.tab_groups[0].tabs.push(tab);
+        before.tab_groups[0].active_tab = Some(tab);
+        before.bindings.push(WorkspaceBinding {
+            tab_id: tab,
+            profile_id: None,
+            local_program: Some("pwsh.exe".into()),
+            title: "PowerShell".into(),
+        });
+
+        let mut target = before.clone();
+        target.bindings[0].local_program = Some("wsl.exe".into());
+
+        let plan = WorkspaceRestorePlan::new(1, before, target)
+            .unwrap_or_else(|e| panic!("restore plan: {e}"));
+        assert!(!plan.retain_tabs.contains(&tab));
+        assert!(plan.detach_tabs.contains(&tab));
+        assert!(plan.placeholder_tabs.contains(&tab));
+    }
 }

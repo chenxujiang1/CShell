@@ -364,6 +364,7 @@ impl SftpClient {
                             if file.filename == "." || file.filename == ".." {
                                 continue;
                             }
+                            let entry_path = directory_entry_path(&path, &file.filename)?;
                             if entries.len() == max_entries {
                                 return Ok(DirectoryPage {
                                     entries,
@@ -371,7 +372,7 @@ impl SftpClient {
                                 });
                             }
                             entries.push(RemoteDirectoryEntry {
-                                path: join_remote_path(&path, &file.filename),
+                                path: entry_path,
                                 name: file.filename,
                                 metadata: map_metadata(&file.attrs),
                             });
@@ -762,6 +763,21 @@ fn map_metadata(attributes: &FileAttributes) -> RemoteMetadata {
 
 fn is_status(error: &russh_sftp::client::error::Error, expected: StatusCode) -> bool {
     matches!(error, russh_sftp::client::error::Error::Status(status) if status.status_code == expected)
+}
+
+fn directory_entry_path(parent: &str, name: &str) -> Result<String, SftpError> {
+    if name.is_empty()
+        || name.len() > 4096
+        || name.chars().any(char::is_control)
+        || name.contains(['/', '\\'])
+    {
+        return Err(SftpError::InvalidRemotePath(String::new()));
+    }
+    let path = join_remote_path(parent, name);
+    if path.len() > 4096 {
+        return Err(SftpError::InvalidRemotePath(String::new()));
+    }
+    Ok(path)
 }
 
 fn join_remote_path(parent: &str, child: &str) -> String {

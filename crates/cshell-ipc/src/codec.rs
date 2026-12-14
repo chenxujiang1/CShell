@@ -99,11 +99,21 @@ pub async fn read_envelope<R>(reader: &mut R) -> Result<Envelope, IpcError>
 where
     R: AsyncRead + Unpin,
 {
+    read_envelope_with_limit(reader, DEFAULT_MAX_FRAME_SIZE).await
+}
+
+pub(crate) async fn read_envelope_with_limit<R>(
+    reader: &mut R,
+    limit: usize,
+) -> Result<Envelope, IpcError>
+where
+    R: AsyncRead + Unpin,
+{
     let frame_len = reader.read_u32().await? as usize;
-    if frame_len > DEFAULT_MAX_FRAME_SIZE {
+    if frame_len > limit {
         return Err(IpcError::FrameTooLarge {
             actual: frame_len,
-            limit: DEFAULT_MAX_FRAME_SIZE,
+            limit,
         });
     }
     let mut payload = Zeroizing::new(vec![0_u8; frame_len]);

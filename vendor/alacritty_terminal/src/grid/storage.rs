@@ -146,6 +146,30 @@ impl<T> Storage<T> {
         self.inner.capacity()
     }
 
+    #[inline]
+    pub fn spare_len(&self) -> usize {
+        self.inner.len().saturating_sub(self.len)
+    }
+
+    pub fn spare_memory_bytes(&self) -> usize
+    where
+        T: super::GridCell,
+    {
+        let total = self.inner.len();
+        if total <= self.len {
+            return 0;
+        }
+        let mut bytes = 0;
+        for pos in self.len..total {
+            let mut index = self.zero + pos;
+            if index >= total {
+                index -= total;
+            }
+            bytes += self.inner[index].retained_memory_bytes();
+        }
+        bytes
+    }
+
     pub fn release_cache(&mut self) {
         self.truncate();
         self.inner.shrink_to_fit();

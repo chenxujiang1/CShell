@@ -889,7 +889,7 @@ impl TaskIpcService {
                 name: host.name.clone(),
                 address: host.address.clone(),
                 port: host.port,
-                row: row.clone(),
+                row: row.for_v1_ipc(),
             })
             .collect();
         let (active, recovery) = self.0.uploads.activity(id).map_err(upload_status)?;

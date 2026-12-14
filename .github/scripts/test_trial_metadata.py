@@ -9,6 +9,7 @@ import plistlib
 import tempfile
 import unittest
 from unittest.mock import patch
+from publish_macos_trial import publish
 
 SPEC = importlib.util.spec_from_file_location("trial_metadata", Path(__file__).with_name("trial_metadata.py"))
 metadata = importlib.util.module_from_spec(SPEC)
@@ -93,6 +94,74 @@ class PackageTests(unittest.TestCase):
         path.write_bytes(plistlib.dumps(value))
         with self.assertRaises(ValueError):
             metadata.verify_plist(path, data)
+
+
+class MacPublishTests(unittest.TestCase):
+    def setUp(self):
+        parent = Path(__file__).resolve().parents[2] / "target"
+        parent.mkdir(exist_ok=True)
+        temp = tempfile.TemporaryDirectory(dir=parent)
+        self.addCleanup(temp.cleanup)
+        self.output = Path(temp.name).resolve()
+        platform = self.output / "macos-arm64"
+        self.stage = platform / ".CShell.app.staging.test"
+        self.stage.mkdir(parents=True)
+        archive = self.output / "CShell-trial-macos-arm64.zip"
+        self.targets = [platform / "CShell.app", platform / "build-info.json",
+                        archive, archive.with_suffix(".zip.sha256")]
+        for target in self.targets:
+            for item, content in [(target, b"old"), (self.stage / target.name, b"new")]:
+                if item.suffix == ".app":
+                    item.mkdir()
+                    item = item / "executable"
+                item.write_bytes(content)
+
+    def assert_content(self, target, expected):
+        if target.suffix == ".app":
+            target = target / "executable"
+        self.assertEqual(target.read_bytes(), expected)
+
+    def fail_moves(self, *steps):
+        original = Path.replace
+        calls = 0
+
+        def replace(source, destination):
+            nonlocal calls
+            calls += 1
+            if calls in steps:
+                raise OSError("simulated move failure")
+            return original(source, destination)
+
+        with patch.object(Path, "replace", replace):
+            publish(self.stage, self.output)
+
+    def test_all_failure_points_restore_old_set_and_allow_retry(self):
+        for step in range(1, 9):
+            with self.subTest(step=step), self.assertRaisesRegex(OSError, "simulated"):
+                self.fail_moves(step)
+            for item in self.targets:
+                self.assert_content(item, b"old")
+                self.assert_content(self.stage / item.name, b"new")
+        publish(self.stage, self.output)
+        for item in self.targets:
+            self.assert_content(item, b"new")
+
+    def test_partial_first_install_leaves_no_new_entries(self):
+        self.targets[1].unlink()
+        self.targets[2].unlink()
+        with self.assertRaisesRegex(OSError, "simulated"):
+            self.fail_moves(6)
+        for item in self.targets[1:3]:
+            self.assertFalse(item.exists())
+        for item in self.targets[::3]:
+            self.assert_content(item, b"old")
+
+    def test_restore_error_preserves_old_item_and_rolls_back_the_rest(self):
+        with self.assertRaisesRegex(RuntimeError, "rollback failed"):
+            self.fail_moves(8, 9)
+        self.assert_content(self.stage / "previous" / self.targets[-1].name, b"old")
+        for item in self.targets[:-1]:
+            self.assert_content(item, b"old")
 
 
 class ComponentTests(unittest.TestCase):

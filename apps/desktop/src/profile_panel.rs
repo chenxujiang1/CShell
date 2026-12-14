@@ -34,6 +34,94 @@ struct LocalDraft {
     launch_env: Vec<(String, String)>,
 }
 
+fn validate_local_fields(
+    program: &str,
+    args: &[String],
+    cwd: &LocalWorkingDirectory,
+    env_rows: &[(String, String)],
+) -> Result<BTreeMap<String, String>, String> {
+    const MAX_LOCAL_PATH_BYTES: usize = 4096;
+    let trimmed_program = program.trim();
+    if trimmed_program.is_empty() {
+        return Err("请先从“已安装的终端”选择终端，或填写本地程序路径。".into());
+    }
+    if trimmed_program.len() > MAX_LOCAL_PATH_BYTES || trimmed_program.chars().any(char::is_control)
+    {
+        return Err("程序路径包含无效控制字符或超过长度限制。".into());
+    }
+    if args.len() > 256 {
+        return Err("启动参数数量不能超过 256 项。".into());
+    }
+    let mut args_bytes = 0usize;
+    for (index, arg) in args.iter().enumerate() {
+        if arg.contains('\0') || arg.len() > 4096 {
+            return Err(format!(
+                "第 {} 项启动参数包含非法空字符或超过 4096 字节限制。",
+                index + 1
+            ));
+        }
+        args_bytes = args_bytes.saturating_add(arg.len());
+    }
+    if args_bytes > 64 * 1024 {
+        return Err("启动参数总长度超过 64 KiB 限制。".into());
+    }
+    if let LocalWorkingDirectory::Explicit { path } = cwd {
+        let trimmed_path = path.trim();
+        if trimmed_path.is_empty() {
+            return Err("已选择“指定目录”，请填写工作目录路径。".into());
+        }
+        if trimmed_path.len() > MAX_LOCAL_PATH_BYTES || trimmed_path.chars().any(char::is_control) {
+            return Err("工作目录路径包含无效控制字符或超过长度限制。".into());
+        }
+    }
+    if env_rows.len() > 128 {
+        return Err("环境变量数量不能超过 128 项。".into());
+    }
+    let mut env_overrides = BTreeMap::new();
+    let mut upper_keys = BTreeSet::new();
+    let mut env_bytes = 0usize;
+    for (index, (key, value)) in env_rows.iter().enumerate() {
+        if key.is_empty() {
+            return Err(format!(
+                "第 {} 行环境变量名称不能为空（不需要请点击“移除”）。",
+                index + 1
+            ));
+        }
+        let mut chars = key.chars();
+        let valid_name = chars
+            .next()
+            .is_some_and(|c| c == '_' || c.is_ascii_alphabetic())
+            && chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
+            && key.len() <= 128;
+        if !valid_name {
+            return Err(format!(
+                "环境变量“{key}”名称无效：需以英文字母或下划线开头，且仅包含字母、数字和下划线。"
+            ));
+        }
+        if cshell_domain::reserved_local_environment_name(key) {
+            return Err(format!(
+                "环境变量“{key}”使用了保留前缀 CSHELL_，不允许覆盖。"
+            ));
+        }
+        if !upper_keys.insert(key.to_ascii_uppercase()) {
+            return Err(format!(
+                "环境变量“{key}”重复（Windows 下环境变量名不区分大小写）。"
+            ));
+        }
+        if value.contains('\0') || value.len() > 16 * 1024 {
+            return Err(format!(
+                "环境变量“{key}”的值包含非法空字符或超过 16 KiB 限制。"
+            ));
+        }
+        env_bytes = env_bytes.saturating_add(key.len() + value.len());
+        env_overrides.insert(key.clone(), value.clone());
+    }
+    if env_bytes > 64 * 1024 {
+        return Err("环境变量总大小超过 64 KiB 限制。".into());
+    }
+    Ok(env_overrides)
+}
+
 impl LocalDraft {
     fn from_connection(connection: Option<&LocalConnectionRecord>) -> Self {
         let Some(connection) = connection else {
@@ -64,26 +152,25 @@ impl LocalDraft {
         }
     }
     fn record(&self, profile_id: ProfileId) -> Result<LocalConnectionRecord, String> {
-        let env_overrides: BTreeMap<_, _> = self.env.iter().cloned().collect();
-        if env_overrides.len() != self.env.len() {
-            return Err("Environment names must be unique".into());
-        }
+        let cwd = match self.cwd_kind {
+            1 => LocalWorkingDirectory::Home,
+            2 => LocalWorkingDirectory::Explicit {
+                path: self.cwd_path.trim().to_owned(),
+            },
+            _ => LocalWorkingDirectory::Inherit,
+        };
+        let env_overrides = validate_local_fields(&self.program, &self.args, &cwd, &self.env)?;
         let record = LocalConnectionRecord {
             profile_id,
             close_policy: self.close_policy,
-            program: self.program.clone(),
+            program: self.program.trim().to_owned(),
             args: self.args.clone(),
-            cwd: match self.cwd_kind {
-                1 => LocalWorkingDirectory::Home,
-                2 => LocalWorkingDirectory::Explicit {
-                    path: self.cwd_path.clone(),
-                },
-                _ => LocalWorkingDirectory::Inherit,
-            },
+            cwd,
             env_overrides,
         };
-        cshell_application::validate_local_connection(&record)
-            .map_err(|error| error.to_string())?;
+        cshell_application::validate_local_connection(&record).map_err(|_| {
+            "本地终端配置无效，请检查程序路径、启动参数、工作目录与环境变量。".to_owned()
+        })?;
         Ok(record)
     }
 
@@ -91,18 +178,22 @@ impl LocalDraft {
         &self,
         saved: &LocalConnectionRecord,
     ) -> Result<cshell_ipc::LocalLaunchOptions, String> {
-        let env_overrides: BTreeMap<_, _> = self.launch_env.iter().cloned().collect();
-        if env_overrides.len() != self.launch_env.len() {
-            return Err("Environment names must be unique".into());
-        }
-        let cwd_path = (!self.launch_cwd.is_empty()).then(|| self.launch_cwd.clone());
+        let trimmed_cwd = self.launch_cwd.trim();
+        let cwd_path = (!trimmed_cwd.is_empty()).then(|| trimmed_cwd.to_owned());
+        let cwd = cwd_path
+            .as_ref()
+            .map_or(LocalWorkingDirectory::Inherit, |path| {
+                LocalWorkingDirectory::Explicit { path: path.clone() }
+            });
+        let env_overrides =
+            validate_local_fields(&saved.program, &saved.args, &cwd, &self.launch_env)?;
         let mut checked = saved.clone();
         checked.env_overrides.clone_from(&env_overrides);
         if let Some(path) = &cwd_path {
             checked.cwd = LocalWorkingDirectory::Explicit { path: path.clone() };
         }
         cshell_application::validate_local_connection(&checked)
-            .map_err(|error| error.to_string())?;
+            .map_err(|_| "临时启动覆盖参数无效，请检查目录和环境变量。".to_owned())?;
         Ok(cshell_ipc::LocalLaunchOptions {
             cwd_path,
             env_overrides,
@@ -171,12 +262,20 @@ impl Drop for ProfileDraft {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct PendingOpenAfterSave {
+    profile_id: ProfileId,
+    after_save_sequence: u64,
+    awaits_credential: bool,
+}
+
 pub struct ProfilePanel {
     pub open: bool,
     vault_panel: crate::vault_panel::VaultPanel,
     package_panel: crate::credential_package::CredentialPackagePanel,
     export_panel: crate::profile_export::ProfileExportPanel,
     seen_generation: u64,
+    seen_save_sequence: u64,
     catalog: Option<DesktopProfileCatalog>,
     preview: Option<ProfileImportPreviewData>,
     preview_source: Option<ProfileImportSource>,
@@ -186,6 +285,7 @@ pub struct ProfilePanel {
     host_key_preview: Option<HostKeyPreviewData>,
     host_key_prompt: Option<crate::host_key_prompt::HostKeyPrompt>,
     local_shells: Vec<cshell_ipc::LocalShellData>,
+    preferred_local_shell: Option<String>,
     error: Option<String>,
     launch_error: Option<String>,
     launch_error_profile: Option<ProfileId>,
@@ -199,6 +299,9 @@ pub struct ProfilePanel {
     selected: Option<Selected>,
     pending_ssh_entry: bool,
     pending_new_ssh: bool,
+    pending_new_local: bool,
+    pending_open_after_save: Option<PendingOpenAfterSave>,
+    ready_to_open: Option<ProfileId>,
     folder_draft: Option<ProfileFolder>,
     profile_draft: Option<ProfileDraft>,
     import_path: String,
@@ -228,6 +331,7 @@ impl Default for ProfilePanel {
             package_panel: crate::credential_package::CredentialPackagePanel::default(),
             export_panel: crate::profile_export::ProfileExportPanel::default(),
             seen_generation: 0,
+            seen_save_sequence: 0,
             catalog: None,
             preview: None,
             preview_source: None,
@@ -237,6 +341,7 @@ impl Default for ProfilePanel {
             host_key_preview: None,
             host_key_prompt: None,
             local_shells: Vec::new(),
+            preferred_local_shell: None,
             error: None,
             launch_error: None,
             launch_error_profile: None,
@@ -250,6 +355,9 @@ impl Default for ProfilePanel {
             selected: None,
             pending_ssh_entry: false,
             pending_new_ssh: false,
+            pending_new_local: false,
+            pending_open_after_save: None,
+            ready_to_open: None,
             folder_draft: None,
             profile_draft: None,
             import_path: String::new(),
@@ -286,12 +394,33 @@ impl ProfilePanel {
         self.vault_panel.clear();
         self.package_panel.clear();
     }
+    pub fn set_preferred_local_shell(&mut self, program: Option<String>) {
+        self.preferred_local_shell = program;
+    }
+
+    pub fn take_ready_to_open(&mut self) -> Option<ProfileId> {
+        self.ready_to_open.take()
+    }
+
     pub fn open_new_ssh_profile(&mut self) {
         self.open = true;
         self.pending_ssh_entry = false;
+        self.pending_new_local = false;
+        self.pending_open_after_save = None;
         self.pending_new_ssh = self.catalog.is_none();
         if !self.pending_new_ssh {
             self.new_ssh_profile();
+        }
+    }
+
+    pub fn open_new_local_profile(&mut self) {
+        self.open = true;
+        self.pending_ssh_entry = false;
+        self.pending_new_ssh = false;
+        self.pending_open_after_save = None;
+        self.pending_new_local = self.catalog.is_none();
+        if !self.pending_new_local {
+            self.new_local_profile();
         }
     }
 
@@ -348,6 +477,25 @@ impl ProfilePanel {
             favorite: false,
             terminal: TerminalOverrides::default(),
         });
+    }
+
+    fn new_local_profile(&mut self) {
+        self.select_profile(ProfileRecord {
+            id: ProfileId::new(),
+            name: String::new(),
+            kind: ProfileKind::Local,
+            folder_id: None,
+            tags: BTreeSet::new(),
+            favorite: false,
+            terminal: TerminalOverrides::default(),
+        });
+        if let Some(draft) = &mut self.profile_draft {
+            prefill_local_draft(
+                draft,
+                &self.local_shells,
+                self.preferred_local_shell.as_deref(),
+            );
+        }
     }
 
     pub fn set_launch_error(
@@ -408,6 +556,8 @@ impl ProfilePanel {
         self.launch_error = None;
         self.launch_error_profile = None;
         self.pending_host_key_prompt = None;
+        self.pending_open_after_save = None;
+        self.ready_to_open = None;
         self.clear_secrets();
     }
     pub(crate) fn take_cancelled_connection(&mut self) -> Option<ProfileId> {
@@ -419,6 +569,7 @@ impl ProfilePanel {
             return false;
         }
         self.seen_generation = view.generation;
+        self.seen_save_sequence = view.save_sequence;
         self.credential_pending = view.credential_pending;
         self.package_panel.sync(view);
         let generation_changed = self
@@ -465,6 +616,9 @@ impl ProfilePanel {
         if self.pending_new_ssh && self.catalog.is_some() {
             self.pending_new_ssh = false;
             self.new_ssh_profile();
+        } else if self.pending_new_local && self.catalog.is_some() {
+            self.pending_new_local = false;
+            self.new_local_profile();
         } else if self.pending_ssh_entry && self.catalog.is_some() {
             self.select_ssh_entry();
         } else if catalog_changed {
@@ -494,6 +648,43 @@ impl ProfilePanel {
                 None => {}
             }
         }
+        if let Some(draft) = &mut self.profile_draft
+            && draft.record.kind == ProfileKind::Local
+            && !draft.had_local_connection
+            && draft.local.program.trim().is_empty()
+            && !self.local_shells.is_empty()
+        {
+            prefill_local_draft(
+                draft,
+                &self.local_shells,
+                self.preferred_local_shell.as_deref(),
+            );
+        }
+        if let Some(pending) = self.pending_open_after_save {
+            if view.save_sequence != pending.after_save_sequence {
+                if view.last_save_succeeded
+                    && self.error.is_none()
+                    && (!pending.awaits_credential || !view.credential_pending)
+                    && self.catalog.as_ref().is_some_and(|catalog| {
+                        catalog
+                            .ssh_connections
+                            .iter()
+                            .any(|c| c.profile_id == pending.profile_id)
+                            || catalog
+                                .local_connections
+                                .iter()
+                                .any(|c| c.profile_id == pending.profile_id)
+                    })
+                {
+                    self.pending_open_after_save = None;
+                    self.ready_to_open = Some(pending.profile_id);
+                } else if !view.last_save_succeeded || self.error.is_some() {
+                    self.pending_open_after_save = None;
+                }
+            } else if self.error.is_some() {
+                self.pending_open_after_save = None;
+            }
+        }
         self.try_host_key_prompt();
         if let Some(prompt) = &mut self.host_key_prompt {
             prompt.sync(view);
@@ -507,6 +698,7 @@ impl ProfilePanel {
             prompt.fail(message);
         }
         self.credential_pending = false;
+        self.pending_open_after_save = None;
         self.vault_panel.request_failed();
         self.error = Some(message.into());
     }
@@ -650,10 +842,7 @@ impl ProfilePanel {
                         self.new_ssh_profile();
                     }
                     if ui.button("新建本地终端").clicked() {
-                        self.new_ssh_profile();
-                        if let Some(draft) = &mut self.profile_draft {
-                            draft.record.kind = ProfileKind::Local;
-                        }
+                        self.new_local_profile();
                     }
                     if ui.button("新建文件夹").clicked() {
                         self.select_folder(ProfileFolder {
@@ -791,6 +980,7 @@ impl ProfilePanel {
                                             draft,
                                             catalog,
                                             &local_shells,
+                                            self.preferred_local_shell.as_deref(),
                                             host_key_preview.as_ref(),
                                             self.editor_tab,
                                         ) {
@@ -823,9 +1013,16 @@ impl ProfilePanel {
                 ui.separator();
                 // Primary actions remain visible when a settings page scrolls.
                 if let Some(draft) = &mut self.profile_draft {
-                    let (value, removed) = draw_profile_actions(ui, draft, catalog);
-                    if value.is_some() {
-                        command = value;
+                    let (value, removed, open_after_save) =
+                        draw_profile_actions(ui, draft, catalog);
+                    if let Some(cmd) = value {
+                        self.pending_open_after_save =
+                            open_after_save.map(|profile_id| PendingOpenAfterSave {
+                                profile_id,
+                                after_save_sequence: self.seen_save_sequence,
+                                awaits_credential: cmd.is_credential_mutation(),
+                            });
+                        command = Some(cmd);
                     }
                     clear_selection |= removed;
                 } else if let Some(draft) = &mut self.folder_draft {
@@ -1244,11 +1441,32 @@ impl ProfilePanel {
     }
 }
 
+fn prefill_local_draft(
+    draft: &mut ProfileDraft,
+    shells: &[cshell_ipc::LocalShellData],
+    preferred_local_shell: Option<&str>,
+) {
+    if !draft.local.program.trim().is_empty() {
+        return;
+    }
+    let chosen = preferred_local_shell
+        .and_then(|program| shells.iter().find(|shell| shell.program == program))
+        .or_else(|| shells.first());
+    if let Some(shell) = chosen {
+        draft.local.program.clone_from(&shell.program);
+        draft.local.args.clone_from(&shell.args);
+        if draft.record.name.trim().is_empty() {
+            draft.record.name.clone_from(&shell.name);
+        }
+    }
+}
+
 fn draw_profile_page(
     ui: &mut egui::Ui,
     draft: &mut ProfileDraft,
     catalog: &DesktopProfileCatalog,
     local_shells: &[cshell_ipc::LocalShellData],
+    preferred_local_shell: Option<&str>,
     host_key_preview: Option<&HostKeyPreviewData>,
     tab: u8,
 ) -> Option<ProfileClientCommand> {
@@ -1257,11 +1475,15 @@ fn draw_profile_page(
         0 => {
             ui.heading("连接信息");
             cshell_ui::form::text(ui, "名称", &mut draft.record.name);
+            let previous_kind = draft.record.kind;
             ui.horizontal_wrapped(|ui| {
                 ui.label("类型");
                 ui.selectable_value(&mut draft.record.kind, ProfileKind::Ssh, "SSH");
                 ui.selectable_value(&mut draft.record.kind, ProfileKind::Local, "本地");
             });
+            if previous_kind != ProfileKind::Local && draft.record.kind == ProfileKind::Local {
+                prefill_local_draft(draft, local_shells, preferred_local_shell);
+            }
 
             ui.separator();
             if draft.record.kind == ProfileKind::Ssh {
@@ -1273,27 +1495,42 @@ fn draw_profile_page(
                 ui.separator();
                 command = authentication::draw(ui, draft, catalog);
             } else {
-                if draw_local_fields(ui, &mut draft.local, local_shells) {
+                if draw_local_fields(ui, &mut draft.record.name, &mut draft.local, local_shells) {
                     command = Some(ProfileClientCommand::DiscoverLocalShells);
                 }
-                ui.collapsing("Open once with overrides", |ui| {
-ui.label("Uses the saved Profile. These overrides are not saved; New Shell uses the saved configuration.");
-cshell_ui::form::text(ui, "Directory (empty uses Profile)", &mut draft.local.launch_cwd);
-ui.label("Use non-secret values. Environment overrides are sent to the local process.");
-draw_environment_rows(ui, &mut draft.local.launch_env);
-if let Some(saved) = catalog.local_connections.iter().find(|item| item.profile_id == draft.record.id) {
-match draft.local.launch_options(saved) {
-Ok(options) => {
-if ui.button("Open with these overrides").clicked() {
-command = Some(ProfileClientCommand::OpenLocal(draft.record.id, options));
-draft.local.launch_cwd.clear();
-draft.local.launch_env.clear();
-}
-}
-Err(error) => { ui.colored_label(cshell_ui::theme::WARNING, error); }
-}
-}
-});
+                ui.collapsing("使用临时目录 / 环境变量打开一次", |ui| {
+                    ui.weak("基于已保存配置临时覆盖本次启动，不会修改原配置。");
+                    cshell_ui::form::text(
+                        ui,
+                        "临时目录（留空沿用配置）",
+                        &mut draft.local.launch_cwd,
+                    );
+                    ui.weak("仅填写非敏感配置值，覆盖变量会直接传递给本地进程。");
+                    draw_environment_rows(ui, &mut draft.local.launch_env);
+                    if let Some(saved) = catalog
+                        .local_connections
+                        .iter()
+                        .find(|item| item.profile_id == draft.record.id)
+                    {
+                        match draft.local.launch_options(saved) {
+                            Ok(options) => {
+                                if ui.button("使用临时覆盖打开").clicked() {
+                                    command = Some(ProfileClientCommand::OpenLocal(
+                                        draft.record.id,
+                                        options,
+                                    ));
+                                    draft.local.launch_cwd.clear();
+                                    draft.local.launch_env.clear();
+                                }
+                            }
+                            Err(error) => {
+                                ui.colored_label(cshell_ui::theme::WARNING, error);
+                            }
+                        }
+                    } else {
+                        ui.weak("请先保存本地配置后再使用临时覆盖打开。");
+                    }
+                });
             }
         }
         1 => {
@@ -1571,14 +1808,19 @@ fn draw_profile_actions(
     ui: &mut egui::Ui,
     draft: &mut ProfileDraft,
     catalog: &DesktopProfileCatalog,
-) -> (Option<ProfileClientCommand>, bool) {
+) -> (Option<ProfileClientCommand>, bool, Option<ProfileId>) {
     let mut command = None;
     let mut clear_selection = false;
+    let mut open_after_save = None;
     let local_target = draft.local.record(draft.record.id);
-    if draft.record.kind == ProfileKind::Local
-        && let Err(error) = &local_target
-    {
-        ui.colored_label(cshell_ui::theme::WARNING, error);
+    let local_name_empty =
+        draft.record.kind == ProfileKind::Local && draft.record.name.trim().is_empty();
+    if draft.record.kind == ProfileKind::Local {
+        if local_name_empty {
+            ui.colored_label(cshell_ui::theme::WARNING, "请填写配置名称。");
+        } else if let Err(error) = &local_target {
+            ui.colored_label(cshell_ui::theme::WARNING, error);
+        }
     }
     let target_incomplete = draft.record.kind == ProfileKind::Ssh
         && ((draft.ssh_host.trim().is_empty() && !draft.ssh_username.trim().is_empty())
@@ -1590,16 +1832,24 @@ fn draw_profile_actions(
             "请填写主机。若要在配置中保存密码，请同时填写用户名；也可留空账号密码，在连接时填写。",
         );
     }
+    let can_save = !target_incomplete
+        && (draft.record.kind != ProfileKind::Local || (!local_name_empty && local_target.is_ok()));
+    let can_save_and_open =
+        can_save && (draft.record.kind == ProfileKind::Local || !draft.ssh_host.trim().is_empty());
     ui.horizontal_wrapped(|ui| {
-        if ui
+        let save_clicked = ui
             .add_enabled(
-                !target_incomplete
-                    && (draft.record.kind != ProfileKind::Local || local_target.is_ok()),
+                can_save,
                 egui::Button::new(egui::RichText::new("保存配置").color(cshell_ui::theme::ACCENT))
                     .fill(cshell_ui::theme::ACCENT_FILL),
             )
-            .clicked()
-        {
+            .clicked();
+        let save_and_open_clicked = ui
+            .add_enabled(can_save_and_open, egui::Button::new("保存并打开"))
+            .on_hover_text("保存当前配置后直接在新标签中打开")
+            .clicked();
+        if save_clicked || save_and_open_clicked {
+            draft.record.name = draft.record.name.trim().to_owned();
             draft.record.tags = draft
                 .tags
                 .split(',')
@@ -1652,6 +1902,9 @@ fn draw_profile_actions(
                         draft.record.id.as_uuid().as_bytes().to_vec(),
                     )),
                 });
+            }
+            if save_and_open_clicked {
+                open_after_save = Some(draft.record.id);
             }
             command = Some(
                 if draft.record.kind == ProfileKind::Ssh && !draft.password.is_empty() {
@@ -1707,7 +1960,7 @@ fn draw_profile_actions(
         }
     });
 
-    (command, clear_selection)
+    (command, clear_selection, open_after_save)
 }
 
 fn matches_search(value: &str, search: &str) -> bool {
@@ -1830,10 +2083,68 @@ fn optional_text(value: &str) -> Option<String> {
 
 fn draw_local_fields(
     ui: &mut egui::Ui,
+    record_name: &mut String,
     draft: &mut LocalDraft,
     shells: &[cshell_ipc::LocalShellData],
 ) -> bool {
     ui.heading("本地程序");
+    let mut refresh = false;
+    let current_shell = shells
+        .iter()
+        .find(|shell| shell.program == draft.program.trim());
+    let selected_shell_label = current_shell.map(|shell| shell.name.as_str()).unwrap_or(
+        if draft.program.trim().is_empty() {
+            "选择终端"
+        } else {
+            "自定义程序"
+        },
+    );
+    let previous_shell_name = current_shell.map(|shell| shell.name.clone());
+    ui.horizontal_wrapped(|ui| {
+        cshell_ui::form::combo(ui, "已安装的终端")
+            .truncate()
+            .selected_text(selected_shell_label)
+            .show_ui(ui, |ui| {
+                cshell_ui::form::menu(ui);
+                for shell in shells {
+                    let selected = draft.program.trim() == shell.program;
+                    if ui
+                        .selectable_label(selected, &shell.name)
+                        .on_hover_text(&shell.program)
+                        .clicked()
+                    {
+                        draft.program.clone_from(&shell.program);
+                        draft.args.clone_from(&shell.args);
+                        let should_update_name = record_name.trim().is_empty()
+                            || previous_shell_name
+                                .as_deref()
+                                .is_some_and(|prev| record_name.trim() == prev);
+                        if should_update_name {
+                            record_name.clone_from(&shell.name);
+                        }
+                    }
+                }
+            });
+        refresh = ui.button("刷新列表").clicked();
+    });
+    cshell_ui::form::text(ui, "程序路径", &mut draft.program);
+    cshell_ui::form::combo(ui, "工作目录")
+        .truncate()
+        .selected_text(match draft.cwd_kind {
+            1 => "主目录",
+            2 => "指定目录",
+            _ => "继承后台目录",
+        })
+        .show_ui(ui, |ui| {
+            cshell_ui::form::menu(ui);
+            ui.selectable_value(&mut draft.cwd_kind, 0, "继承后台目录");
+            ui.selectable_value(&mut draft.cwd_kind, 1, "主目录");
+            ui.selectable_value(&mut draft.cwd_kind, 2, "指定目录");
+        });
+    if draft.cwd_kind == 2 {
+        cshell_ui::form::text(ui, "目录", &mut draft.cwd_path);
+    }
+    ui.weak("工作目录作用于本地进程；若启动 WSL，可通过下方启动参数设置 Linux 目录（如 --cd ~）。");
     cshell_ui::form::combo(ui, "关闭视图时")
         .truncate()
         .selected_text(match draft.close_policy {
@@ -1853,26 +2164,9 @@ fn draw_local_fields(
                 "终止进程",
             );
         });
-    ui.label("Applies when explicitly closing a view. Disconnects and application exit keep the session running.");
-    let mut refresh = false;
-    ui.horizontal_wrapped(|ui| {
-        cshell_ui::form::combo(ui, "已安装的终端")
-            .truncate()
-            .selected_text("选择终端")
-            .show_ui(ui, |ui| {
-                cshell_ui::form::menu(ui);
-                for shell in shells {
-                    if ui.selectable_label(false, &shell.name).clicked() {
-                        draft.program.clone_from(&shell.program);
-                        draft.args.clone_from(&shell.args);
-                    }
-                }
-            });
-        refresh = ui.button("刷新列表").clicked();
-    });
-    cshell_ui::form::text(ui, "程序路径", &mut draft.program);
-    ui.label("Arguments are passed separately, exactly as entered. No command-line splitting.");
+    ui.weak("仅在手动关闭标签页时生效；断开或退出窗口默认保持后台会话。");
     ui.collapsing("启动参数", |ui| {
+        ui.weak("每行对应一个独立参数，按原样传递，不会按空格拆分。");
         let mut remove = None;
         for (index, arg) in draft.args.iter_mut().enumerate() {
             ui.horizontal_wrapped(|ui| {
@@ -1893,34 +2187,15 @@ fn draw_local_fields(
             draft.args.push(String::new());
         }
     });
-    cshell_ui::form::combo(ui, "工作目录")
-        .truncate()
-        .selected_text(match draft.cwd_kind {
-            1 => "主目录",
-            2 => "指定目录",
-            _ => "继承 daemon 目录",
-        })
-        .show_ui(ui, |ui| {
-            cshell_ui::form::menu(ui);
-            ui.selectable_value(&mut draft.cwd_kind, 0, "继承 daemon 目录");
-            ui.selectable_value(&mut draft.cwd_kind, 1, "主目录");
-            ui.selectable_value(&mut draft.cwd_kind, 2, "指定目录");
-        });
-    if draft.cwd_kind == 2 {
-        cshell_ui::form::text(ui, "目录", &mut draft.cwd_path);
-    }
-    ui.label("The directory applies to the local process. For WSL, set its Linux directory with WSL arguments.");
     ui.collapsing("环境变量", |ui| {
-        ui.label(
-            "Values are saved as plain configuration. Use these fields for non-secret values.",
-        );
+        ui.weak("以明文配置保存，请仅填写非敏感环境变量。");
         draw_environment_rows(ui, &mut draft.env);
     });
     refresh
 }
 
 fn draw_environment_rows(ui: &mut egui::Ui, env: &mut Vec<(String, String)>) {
-    ui.label("CSHELL_ environment names are reserved.");
+    ui.weak("以 CSHELL_ 开头的环境变量名受系统保留，无法覆盖。");
     let mut remove = None;
     for (index, (key, value)) in env.iter_mut().enumerate() {
         ui.horizontal_wrapped(|ui| {

@@ -80,6 +80,8 @@ impl std::fmt::Debug for ProfileImportSource {
 #[derive(Clone, Default)]
 pub struct DesktopProfileView {
     pub generation: u64,
+    pub save_sequence: u64,
+    pub last_save_succeeded: bool,
     pub credential_pending: bool,
     pub(crate) vault_mutations_pending: usize,
     pub host_key_pending: bool,
@@ -327,6 +329,17 @@ pub struct DesktopProfileConnection {
 }
 
 impl DesktopProfileConnection {
+    #[cfg(test)]
+    pub(crate) fn for_view_test(view: DesktopProfileView) -> Self {
+        Self {
+            shared: Arc::new(Mutex::new(view)),
+            sender: None,
+            worker: None,
+            lock_sender: None,
+            lock_worker: None,
+        }
+    }
+
     pub fn start(config: DesktopConnectionConfig) -> Result<Self, std::io::Error> {
         let shared = Arc::new(Mutex::new(DesktopProfileView {
             status: "Profiles loading".into(),
@@ -558,7 +571,8 @@ async fn profile_worker(
                         let mut outgoing = request(ProfileOperation::ApplyChanges);
                         outgoing.expected_revision = expected_revision;
                         outgoing.changes = changes;
-                        publish_catalog(&shared, send(&config, outgoing).await.and_then(catalog_from_response));
+                        let result = send(&config, outgoing).await.and_then(catalog_from_response);
+                        publish_save_catalog(&shared, result);
                     }
                     ProfileClientCommand::ApplyWithPassword { expected_revision, changes, profile_id, mut password } => {
                         let mut outgoing = request(ProfileOperation::ApplyChanges);
@@ -572,9 +586,9 @@ async fn profile_worker(
                                     Ok(outgoing) => send(&config, outgoing).await.and_then(|response| check_response(&response)),
                                     Err(error) => Err(error),
                                 }.map_err(|error| format!("配置已保存，但密码未保存：{error}。请检查凭据存储状态后重新填写并保存密码。"));
-                                publish_credential_result(&shared, result, "配置和密码已保存");
+                                publish_save_credential_result(&shared, result, "配置和密码已保存");
                             }
-                            Err(error) => publish_catalog(&shared, Err(error)),
+                            Err(error) => publish_save_catalog_error(&shared, error),
                         }
                     }
                     ProfileClientCommand::ExportOpenSsh { path, expected_revision, selected } => {
@@ -766,12 +780,79 @@ fn publish_credential_result(
     });
 }
 
+fn publish_save_credential_result(
+    shared: &Arc<Mutex<DesktopProfileView>>,
+    result: Result<(), String>,
+    message: &str,
+) {
+    update(shared, |view| {
+        view.credential_pending = false;
+        view.save_sequence = view.save_sequence.wrapping_add(1);
+        match result {
+            Ok(()) => {
+                view.last_save_succeeded = true;
+                view.error = None;
+                view.status = message.to_owned();
+            }
+            Err(error) => {
+                view.last_save_succeeded = false;
+                view.error = Some(error);
+            }
+        }
+    });
+}
+
+fn publish_save_catalog_error(shared: &Arc<Mutex<DesktopProfileView>>, error: String) {
+    update(shared, |view| {
+        view.credential_pending = false;
+        view.save_sequence = view.save_sequence.wrapping_add(1);
+        view.last_save_succeeded = false;
+        view.error = Some(error);
+    });
+}
+
+fn publish_save_catalog(
+    shared: &Arc<Mutex<DesktopProfileView>>,
+    result: Result<DesktopProfileCatalog, String>,
+) {
+    update(shared, |view| {
+        view.save_sequence = view.save_sequence.wrapping_add(1);
+        match result {
+            Ok(catalog) => {
+                if view
+                    .catalog
+                    .as_ref()
+                    .is_some_and(|old| old.revision != catalog.revision)
+                {
+                    view.host_key_preview = None;
+                }
+                view.last_save_succeeded = true;
+                view.status = format!("Profiles revision {}", catalog.revision);
+                view.catalog = Some(catalog);
+                view.preview = None;
+                view.preview_source = None;
+                view.error = None;
+            }
+            Err(error) => {
+                view.last_save_succeeded = false;
+                view.error = Some(error);
+            }
+        }
+    });
+}
+
 fn publish_vault(
     shared: &Arc<Mutex<DesktopProfileView>>,
     result: Result<cshell_ipc::VaultResponse, String>,
     mutation: bool,
 ) {
-    update(shared, |view| match result {
+    let mut view = shared
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let previous_vault = view.vault.clone();
+    let previous_error = view.vault_error.clone();
+    let previous_notice = view.vault_notice.clone();
+    match result {
         Ok(response) => {
             let status = cshell_ipc::VaultControlStatus::try_from(response.status)
                 .unwrap_or(cshell_ipc::VaultControlStatus::Unavailable);
@@ -795,7 +876,14 @@ fn publish_vault(
             view.vault = None;
             view.vault_error = Some(error);
         }
-    });
+    }
+    if mutation
+        || view.vault != previous_vault
+        || view.vault_error != previous_error
+        || view.vault_notice != previous_notice
+    {
+        view.generation = view.generation.wrapping_add(1);
+    }
 }
 
 async fn transfer_package(

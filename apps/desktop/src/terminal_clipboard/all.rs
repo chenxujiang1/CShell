@@ -16,6 +16,9 @@ struct Capture {
 }
 impl Capture {
     fn tail(&self) -> u64 {
+        if self.snapshot.screen_start_line == 0 {
+            return 0;
+        }
         self.snapshot
             .screen_start_line
             .saturating_add(u64::from(self.snapshot.rows))

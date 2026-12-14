@@ -253,6 +253,29 @@ fn rejects_untrusted_names_and_waiting_transfer_times_out() {
     assert_eq!(t.status.unwrap().state, 5);
 }
 
+#[test]
+fn disconnect_flushes_unconfirmed_candidate_without_leaking_recognized_protocol() {
+    let mut ordinary = Transfer::default();
+    let mut out = ordinary.incoming(b"done*");
+    out.extend(ordinary.disconnected());
+    assert_eq!(out, b"done*");
+
+    let mut double_star = Transfer::default();
+    let mut out = double_star.incoming(b"done**");
+    out.extend(double_star.disconnected());
+    assert_eq!(out, b"done**");
+
+    let mut peer = Protocol::Receive(Receiver::new().unwrap());
+    let header = take_wire(&mut peer);
+    let mut protocol = Transfer::default();
+    let mut out = protocol.incoming(&header);
+    out.extend(protocol.incoming(b"protocol-body"));
+    out.extend(protocol.disconnected());
+    assert!(out.is_empty(), "recognized protocol bytes must never leak");
+    assert!(!protocol.busy());
+    assert_eq!(protocol.status.unwrap().state, 5);
+}
+
 /// Run explicitly with CSHELL_LRZSZ_TEST set to a Linux lrzsz source build.
 /// This tests the production adapter against C lrz/sz, not another Rust peer.
 #[cfg(windows)]

@@ -92,7 +92,7 @@ fn password_allowlist_never_fills_otp_passcode_pin_or_echoed_prompts() {
 #[tokio::test]
 async fn otp_round_is_manual_then_saved_password_is_used_once() {
     let root = tempfile::tempdir().unwrap();
-    let vault = VaultController::new(root.path().join("vault"));
+    let vault = VaultController::new(root.path().join("credentials").join("vault"));
     let SshAuthentication::KeyboardInteractive { mut responder } = authentication(
         vault.clone(),
         &target(),
@@ -125,7 +125,7 @@ async fn otp_round_is_manual_then_saved_password_is_used_once() {
 #[tokio::test]
 async fn cancel_drop_and_stale_answers_do_not_reuse_a_challenge() {
     let root = tempfile::tempdir().unwrap();
-    let vault = VaultController::new(root.path().join("vault"));
+    let vault = VaultController::new(root.path().join("credentials").join("vault"));
     let SshAuthentication::KeyboardInteractive { mut responder } =
         authentication(vault.clone(), &target(), None)
     else {
@@ -157,7 +157,7 @@ async fn cancel_drop_and_stale_answers_do_not_reuse_a_challenge() {
 #[tokio::test]
 async fn mixed_prompts_fill_only_password_and_vault_invalidation_cancels_waiting_round() {
     let root = tempfile::tempdir().unwrap();
-    let vault = VaultController::new(root.path().join("vault"));
+    let vault = VaultController::new(root.path().join("credentials").join("vault"));
     let SshAuthentication::KeyboardInteractive { mut responder } = authentication(
         vault.clone(),
         &target(),
@@ -188,7 +188,7 @@ async fn mixed_prompts_fill_only_password_and_vault_invalidation_cancels_waiting
 #[tokio::test]
 async fn closing_sftp_cancels_only_its_challenge_and_fences_late_challenges() {
     let root = tempfile::tempdir().unwrap();
-    let vault = VaultController::new(root.path().join("vault"));
+    let vault = VaultController::new(root.path().join("credentials").join("vault"));
     let a = SessionId::new();
     let b = SessionId::new();
     let SshAuthentication::KeyboardInteractive {

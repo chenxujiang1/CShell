@@ -73,17 +73,7 @@ impl DirectoryCursor {
                         if file.filename == "." || file.filename == ".." {
                             continue;
                         }
-                        if file.filename.is_empty()
-                            || file.filename.len() > 4096
-                            || file.filename.chars().any(char::is_control)
-                            || file.filename.contains(['/', '\\'])
-                        {
-                            return Err(SftpError::InvalidRemotePath(String::new()));
-                        }
-                        let path = join_remote_path(&self.path, &file.filename);
-                        if path.len() > 4096 {
-                            return Err(SftpError::InvalidRemotePath(String::new()));
-                        }
+                        let path = super::directory_entry_path(&self.path, &file.filename)?;
                         self.pending.push_back(RemoteDirectoryEntry {
                             path,
                             name: file.filename,

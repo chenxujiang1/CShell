@@ -169,7 +169,11 @@ impl Fixture {
             )
             .await
             .unwrap();
-        let profiles = Arc::new(ProfileIpcService::new(catalog.into_repository()));
+        let known = root.path().join("known_hosts");
+        std::fs::write(&known, format!("[127.0.0.1]:{} {public}\n", address.port())).unwrap();
+        let profiles = Arc::new(
+            ProfileIpcService::new(catalog.into_repository()).with_known_hosts_path(known.clone()),
+        );
         let vault = &profiles.vault;
         let master = Secret::new(b"shared-ssh-test-master".to_vec());
         vault
@@ -186,8 +190,6 @@ impl Fixture {
                 Some(&Secret::new(b"phase1".to_vec())),
             )
             .unwrap();
-        let known = root.path().join("known_hosts");
-        std::fs::write(&known, format!("[127.0.0.1]:{} {public}\n", address.port())).unwrap();
         let service = SessionIpcService::new(Arc::new(
             LocalSessionRegistry::new(root.path().join("journals"), 16).unwrap(),
         ))

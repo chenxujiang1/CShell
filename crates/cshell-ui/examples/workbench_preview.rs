@@ -97,6 +97,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 None
             },
             title: tab.title.clone(),
+            local_program: None,
         });
         if index != 2 {
             model

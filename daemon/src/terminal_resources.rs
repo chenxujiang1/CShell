@@ -1,9 +1,12 @@
 //! Process-wide history admission and byte-counted output backpressure.
 use crate::AlacrittyTerminalEngine;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant};
 pub(crate) const GLOBAL_HISTORY_BYTES: usize = 512 * 1024 * 1024;
 pub(crate) const OUTPUT_QUEUE_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const OUTPUT_CHUNK_BYTES: usize = 64 * 1024;
+const HISTORY_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
 #[derive(Debug)]
 struct HistoryEntry {
     engine: Weak<Mutex<AlacrittyTerminalEngine>>,
@@ -14,13 +17,26 @@ struct HistoryEntry {
 pub(crate) struct HistoryPool {
     limit: usize,
     engines: Mutex<Vec<HistoryEntry>>,
+    epoch: Instant,
+    last_refresh_ms: AtomicU64,
+    #[cfg(test)]
+    scan_count: AtomicU64,
 }
 impl HistoryPool {
     pub(crate) fn new(limit: usize) -> Self {
         Self {
             limit,
             engines: Mutex::new(Vec::new()),
+            epoch: Instant::now(),
+            last_refresh_ms: AtomicU64::new(0),
+            #[cfg(test)]
+            scan_count: AtomicU64::new(0),
         }
+    }
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.epoch.elapsed().as_millis())
+            .unwrap_or(u64::MAX - 1)
+            .saturating_add(1)
     }
     #[cfg(test)]
     fn register(&self, engine: &Arc<Mutex<AlacrittyTerminalEngine>>) {
@@ -43,6 +59,7 @@ impl HistoryPool {
         });
         Self::refresh_activity(&mut entries);
         self.apply_quotas(&entries);
+        self.last_refresh_ms.store(self.now_ms(), Ordering::Relaxed);
     }
     fn refresh_activity(entries: &mut [HistoryEntry]) -> bool {
         let mut changed = false;
@@ -80,6 +97,8 @@ impl HistoryPool {
         }
     }
     fn refresh(&self) {
+        #[cfg(test)]
+        self.scan_count.fetch_add(1, Ordering::Relaxed);
         let mut entries = self
             .engines
             .lock()
@@ -90,6 +109,23 @@ impl HistoryPool {
         if entries.len() != previous || changed {
             self.apply_quotas(&entries);
         }
+        self.last_refresh_ms.store(self.now_ms(), Ordering::Relaxed);
+    }
+    fn refresh_coalesced(&self, min_interval: Duration) {
+        let min_ms = u64::try_from(min_interval.as_millis()).unwrap_or(u64::MAX);
+        let now = self.now_ms();
+        let previous = self.last_refresh_ms.load(Ordering::Relaxed);
+        if previous != 0 && now.saturating_sub(previous) < min_ms {
+            return;
+        }
+        if self
+            .last_refresh_ms
+            .compare_exchange(previous, now, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        self.refresh();
     }
 }
 static POOL: OnceLock<HistoryPool> = OnceLock::new();
@@ -101,6 +137,11 @@ pub(crate) fn register_history(
         .register_with_activity(engine, subscribers);
 }
 pub(crate) fn refresh_history() {
+    if let Some(pool) = POOL.get() {
+        pool.refresh_coalesced(HISTORY_REFRESH_INTERVAL);
+    }
+}
+pub(crate) fn refresh_history_now() {
     if let Some(pool) = POOL.get() {
         pool.refresh();
     }
@@ -385,5 +426,43 @@ mod priority_tests {
         drop(second);
         pool.refresh();
         assert_eq!(first.lock().unwrap().history_budget_bytes(), pool.limit);
+    }
+
+    #[test]
+    fn coalesced_idle_refreshes_scale_independently_of_session_count_and_rebalance_on_activity() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let pool = HistoryPool::new(4 * 1024 * 1024);
+        let make = || {
+            Arc::new(Mutex::new(AlacrittyTerminalEngine::new(
+                cshell_domain::TerminalSize::cells(4, 80),
+            )))
+        };
+        let mut sessions = Vec::new();
+        for _ in 0..24 {
+            let engine = make();
+            let subscribers = Arc::new(AtomicUsize::new(0));
+            pool.register_with_activity(&engine, &subscribers);
+            sessions.push((engine, subscribers));
+        }
+
+        // Reset scan counter and trigger coalesced refreshes as if 24 idle sessions timed out together.
+        pool.scan_count.store(0, Ordering::Relaxed);
+        pool.last_refresh_ms.store(0, Ordering::Relaxed);
+        for _ in 0..24 {
+            pool.refresh_coalesced(Duration::from_millis(250));
+        }
+        assert_eq!(
+            pool.scan_count.load(Ordering::Relaxed),
+            1,
+            "idle refreshes in one 250 ms window must coalesce to a single global scan"
+        );
+
+        // Immediate refresh on subscriber transition still rebalances quotas promptly.
+        sessions[0].1.store(1, Ordering::Relaxed);
+        pool.refresh();
+        assert!(
+            sessions[0].0.lock().unwrap().history_budget_bytes()
+                > sessions[1].0.lock().unwrap().history_budget_bytes()
+        );
     }
 }

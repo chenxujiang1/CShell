@@ -22,6 +22,7 @@ fn fixture(count: usize) -> WorkbenchViewModel {
             tab_id: tab,
             profile_id: Some(profile),
             title: title.clone(),
+            local_program: None,
         });
         doc.tab_groups[0].tabs.push(tab);
         model.tabs.push(WorkspaceTabViewModel {
@@ -138,6 +139,7 @@ fn navigator_includes_other_splits_but_never_other_windows() {
         tab_id: foreign,
         profile_id: None,
         title: "other window".into(),
+        local_program: None,
     });
     let list = entries(&model);
     assert_eq!(list.len(), 20);
@@ -233,7 +235,7 @@ fn selected_tab_is_revealed_after_switch_and_resize_without_forcing_manual_scrol
         let plus = tree
             .nodes
             .iter()
-            .find(|(_, n)| n.role() == egui::accesskit::Role::Button && n.label() == Some("+"))
+            .find(|(_, n)| n.role() == egui::accesskit::Role::Button && n.label() == Some("新终端"))
             .unwrap()
             .1
             .bounds()

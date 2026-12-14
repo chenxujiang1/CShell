@@ -7,7 +7,7 @@ use cshell_ipc::{
 use std::sync::{Arc, Mutex};
 use zeroize::Zeroizing;
 
-#[derive(Clone)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct PendingClipboard {
     pub session: SessionId,
     pub token: Zeroizing<Vec<u8>>,
@@ -98,6 +98,9 @@ impl DesktopClipboardConnection {
                     let mut state = worker_shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     // A response from a previously selected tab never becomes a new prompt.
                     if polling && *targets.borrow() != Some(session) { continue; }
+                    let previous_pending = state.pending.clone();
+                    let previous_error = state.error.clone();
+                    let previous_has_approved = state.approved.is_some();
                     match result {
                         Ok(mut response) if response.status == ClipboardStatus::Ok as i32 => {
                             state.error = None;
@@ -117,7 +120,13 @@ impl DesktopClipboardConnection {
                             if !polling { state.error = Some("剪贴板确认结果未知；未写入，也不会自动重试。".into()); }
                         }
                     }
-                    state.generation = state.generation.wrapping_add(1);
+                    if !polling
+                        || state.pending != previous_pending
+                        || state.error != previous_error
+                        || state.approved.is_some() != previous_has_approved
+                    {
+                        state.generation = state.generation.wrapping_add(1);
+                    }
                 }
             });
         })?;

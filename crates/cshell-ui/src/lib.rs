@@ -30,6 +30,12 @@ pub struct SavedSshProfileViewModel {
     pub kind: ProfileKind,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LocalShellOptionViewModel {
+    pub name: String,
+    pub program: String,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SshConnectionState {
     Connected,
@@ -92,6 +98,25 @@ impl TabNavigatorState {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TabCloseScope {
+    Other(TabId),
+    LeftOf(TabId),
+    RightOf(TabId),
+    Disconnected(Option<TabGroupId>),
+    All(Option<TabGroupId>),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BatchCloseConfirmState {
+    pub scope: TabCloseScope,
+    pub title: String,
+    pub total_tabs: usize,
+    pub active_sessions: usize,
+    pub refreshed_notice: Option<String>,
+    pub focus_requested: bool,
+}
+
 #[derive(Debug, Default)]
 pub struct WorkbenchViewModel {
     pub toolbar_hidden: bool,
@@ -102,6 +127,9 @@ pub struct WorkbenchViewModel {
     pub sessions: Vec<SessionTabViewModel>,
     pub reusable_ssh_sessions: Vec<SessionId>,
     pub saved_ssh_profiles: Vec<SavedSshProfileViewModel>,
+    pub local_shells: Vec<LocalShellOptionViewModel>,
+    pub preferred_local_shell: Option<String>,
+    pub discovered_local_shell_supported: Option<bool>,
     pub profile_folders: Vec<ProfileFolder>,
     pub selected_profile: Option<ProfileId>,
     pub sidebar_hidden: bool,
@@ -128,6 +156,8 @@ pub struct WorkbenchViewModel {
     pub ssh_control_busy: bool,
     pub ssh_tab_states: std::collections::BTreeMap<TabId, SshConnectionState>,
     pub ssh_routes: std::collections::BTreeMap<TabId, String>,
+    /// Tabs whose runtime session is disconnected, exited, or not yet launched.
+    pub disconnected_tabs: std::collections::BTreeSet<TabId>,
     /// Selected recipients: false = command bar, true = live keyboard broadcast.
     pub input_target_tabs: std::collections::BTreeMap<TabId, bool>,
     pub unread_output_tabs: std::collections::BTreeSet<TabId>,
@@ -141,12 +171,18 @@ pub struct WorkbenchViewModel {
     pub terminate_target: Option<SessionId>,
     pub terminate_pending: bool,
     pub terminate_error: Option<String>,
+    pub confirm_batch_close: Option<BatchCloseConfirmState>,
 }
 
 impl WorkbenchViewModel {
     #[must_use]
     pub fn help_open(&self) -> bool {
         self.about_open || self.shortcut_help_open
+    }
+
+    #[must_use]
+    pub fn confirm_open(&self) -> bool {
+        self.confirm_terminate || self.confirm_batch_close.is_some()
     }
 }
 
@@ -186,7 +222,12 @@ pub enum WorkbenchMenuCommand {
     QuickCommands,
     LoadQuickCommand(cshell_domain::QuickCommandId),
     NewSshProfile,
+    NewLocalProfile,
+    OpenLocalShellIndex(usize),
+    OpenLocalShellInGroup(usize, TabGroupId),
+    RefreshLocalShells,
     OpenSavedProfile(ProfileId),
+    OpenSavedProfileInGroup(ProfileId, TabGroupId),
     OpenSavedSftp(ProfileId),
     EditSavedProfile(ProfileId),
     ReconnectNewShell,
@@ -196,12 +237,15 @@ pub enum WorkbenchMenuCommand {
     CloseView,
     TerminateSession(SessionId),
     NewWorkspaceTab,
+    NewWorkspaceTabInGroup(TabGroupId),
     CloneWorkspaceSession(TabId),
     CloneSshChannel(TabId),
     NewWorkspaceWindow,
     MoveTabToWindow(TabId, WorkspaceWindowId),
     OpenWorkspaceTab(TabId),
     CloseWorkspaceTab(TabId),
+    CloseWorkspaceTabs(TabCloseScope),
+    ConfirmCloseWorkspaceTabs(TabCloseScope),
     MoveWorkspaceTab(TabId, isize),
     MoveTabToGroup(TabId, TabGroupId),
     SplitWorkspace(SplitAxis),
@@ -358,6 +402,7 @@ mod tests {
                 tab_id: tab,
                 profile_id: None,
                 title: title.into(),
+                local_program: None,
             });
             doc.tab_groups[index].tabs.push(tab);
             doc.tab_groups[index].active_tab = Some(tab);
@@ -461,6 +506,7 @@ mod tests {
             tab_id: tab,
             profile_id: None,
             title: "Other window".into(),
+            local_program: None,
         });
         let mut model = WorkbenchViewModel {
             selected_tab: Some(tab),
@@ -708,7 +754,7 @@ mod tests {
             Some(WorkbenchMenuCommand::CloseWorkspaceTab(tab))
         );
         let update = frame(&context, &mut model, vec![]);
-        let new = button_center(&update, "+");
+        let new = button_center(&update, "新终端");
         click(&context, &mut model, new);
         assert_eq!(
             model.menu_command,

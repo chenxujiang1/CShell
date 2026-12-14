@@ -274,6 +274,79 @@ pub fn reserved_local_environment_name(key: &str) -> bool {
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("CSHELL_"))
 }
 
+fn strip_ascii_prefix_ignore_case<'a>(value: &'a str, prefix: &[u8]) -> Option<&'a str> {
+    let head = value.as_bytes().get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix) {
+        value.get(prefix.len()..)
+    } else {
+        None
+    }
+}
+
+/// Returns whether a local program path refers to WSL (`wsl` / `wsl.exe`).
+#[must_use]
+pub fn is_wsl_program(program: &str, is_windows: bool) -> bool {
+    let Some(base) = program
+        .trim()
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|name| !name.is_empty())
+    else {
+        return false;
+    };
+    let lower = base.to_ascii_lowercase();
+    lower == "wsl" || lower == "wsl.exe" || (is_windows && lower.contains("wsl"))
+}
+
+/// Extracts the target WSL distribution from `wsl.exe` arguments (`-d` / `--distribution`),
+/// stopping at `--`, `-e`, `--exec`, or the first positional Linux command argument.
+#[must_use]
+pub fn extract_wsl_distro_from_args(args: &[String]) -> Option<String> {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        let trimmed = arg.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Everything after `--`, `-e`, or `--exec` belongs to the Linux command,
+        // not to `wsl.exe` itself.
+        if trimmed == "--"
+            || trimmed.eq_ignore_ascii_case("-e")
+            || trimmed.eq_ignore_ascii_case("--exec")
+        {
+            break;
+        }
+        if trimmed.eq_ignore_ascii_case("-d") || trimmed.eq_ignore_ascii_case("--distribution") {
+            if let Some(next) = iter.next().map(|value| value.trim())
+                && !next.is_empty()
+                && !next.starts_with('-')
+            {
+                return Some(next.to_owned());
+            }
+        } else if let Some(rest) = strip_ascii_prefix_ignore_case(trimmed, b"--distribution=")
+            .or_else(|| strip_ascii_prefix_ignore_case(trimmed, b"-d="))
+        {
+            let value = rest.trim();
+            if !value.is_empty() {
+                return Some(value.to_owned());
+            }
+        } else if trimmed.eq_ignore_ascii_case("-u")
+            || trimmed.eq_ignore_ascii_case("--user")
+            || trimmed.eq_ignore_ascii_case("--cd")
+            || trimmed.eq_ignore_ascii_case("--shell-type")
+            || trimmed.eq_ignore_ascii_case("--system")
+        {
+            if !trimmed.eq_ignore_ascii_case("--system") {
+                let _ = iter.next();
+            }
+        } else if !trimmed.starts_with('-') {
+            // A positional argument starts the Linux command (e.g. `wsl.exe sh -d Debian`).
+            break;
+        }
+    }
+    None
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SshAuthStep {

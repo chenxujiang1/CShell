@@ -73,6 +73,9 @@ pub(crate) async fn run(args: &[String]) -> Result<(), &'static str> {
                     MixedRetryBlock::UncertainFile => {
                         "repair uncertain file receipts in the original run first"
                     }
+                    MixedRetryBlock::PendingCleanup => {
+                        "complete temporary file cleanup in the original run first"
+                    }
                     MixedRetryBlock::ActiveFile => "file intent is still active",
                 });
             }

@@ -9,10 +9,14 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 
 mod discovery;
-pub use discovery::discover_shells;
+pub use discovery::{discover_shells, find_discovered_shell};
 
 #[cfg(unix)]
 mod unix_guardian;
+#[cfg(unix)]
+mod unix_io;
+#[cfg(unix)]
+pub use unix_io::PtyIoShutdown;
 #[cfg(unix)]
 mod unix_process_tree;
 #[cfg(windows)]
@@ -128,14 +132,14 @@ pub struct PtySession {
     master: Box<dyn MasterPty + Send>,
     writer: Option<Box<dyn Write + Send>>,
     reader: Option<Box<dyn Read + Send>>,
-    child: Box<dyn Child + Send + Sync>,
+    child: Option<Box<dyn Child + Send + Sync>>,
 }
 
 impl fmt::Debug for PtySession {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("PtySession")
-            .field("process_id", &self.child.process_id())
+            .field("process_id", &self.process_id())
             .field("reader_available", &self.reader.is_some())
             .finish_non_exhaustive()
     }
@@ -240,16 +244,6 @@ impl PtySession {
         }
         command.cwd(cwd);
 
-        let mut child = pair
-            .slave
-            .spawn_command(command)
-            .map_err(|error| LocalPtyError::Spawn(error.to_string()))?;
-        let process_tree = ProcessTree::attach(&*child).map_err(|error| {
-            let _ = child.kill();
-            let _ = child.wait();
-            LocalPtyError::ProcessTree(error)
-        })?;
-        drop(pair.slave);
         let reader = pair
             .master
             .try_clone_reader()
@@ -258,12 +252,25 @@ impl PtySession {
             .master
             .take_writer()
             .map_err(|error| LocalPtyError::Io(std::io::Error::other(error.to_string())))?;
+        let mut child = pair
+            .slave
+            .spawn_command(command)
+            .map_err(|error| LocalPtyError::Spawn(error.to_string()))?;
+        let process_tree = match ProcessTree::attach(&*child) {
+            Ok(tree) => tree,
+            Err(error) => {
+                let _ = child.kill();
+                reap_child(child);
+                return Err(LocalPtyError::ProcessTree(error));
+            }
+        };
+        drop(pair.slave);
         Ok(Self {
             process_tree,
             master: pair.master,
             writer: Some(writer),
             reader: Some(reader),
-            child,
+            child: Some(child),
         })
     }
 
@@ -272,6 +279,21 @@ impl PtySession {
         writer.write_all(bytes)?;
         writer.flush()?;
         Ok(())
+    }
+
+    pub fn take_writer(&mut self) -> Result<Box<dyn Write + Send>, LocalPtyError> {
+        self.writer.take().ok_or(LocalPtyError::InputClosed)
+    }
+
+    #[cfg(unix)]
+    pub fn take_interruptible_io(&mut self) -> Result<unix_io::Transport, LocalPtyError> {
+        let fd = self
+            .master
+            .as_raw_fd()
+            .ok_or_else(|| std::io::Error::other("local PTY master has no Unix file descriptor"))?;
+        let reader = self.take_reader()?;
+        let writer = self.take_writer()?;
+        Ok(unix_io::interruptible(fd, reader, writer)?)
     }
 
     pub fn close_input(&mut self) {
@@ -294,40 +316,99 @@ impl PtySession {
     }
 
     pub fn try_wait(&mut self) -> Result<Option<portable_pty::ExitStatus>, LocalPtyError> {
-        self.child.try_wait().map_err(Into::into)
+        self.child
+            .as_mut()
+            .ok_or(LocalPtyError::InputClosed)?
+            .try_wait()
+            .map_err(Into::into)
     }
 
     pub fn wait(&mut self) -> Result<portable_pty::ExitStatus, LocalPtyError> {
-        self.child.wait().map_err(Into::into)
+        self.child
+            .as_mut()
+            .ok_or(LocalPtyError::InputClosed)?
+            .wait()
+            .map_err(Into::into)
     }
 
     pub fn kill(&mut self) -> Result<(), LocalPtyError> {
+        self.terminate()?;
+        self.wait()?;
+        Ok(())
+    }
+
+    pub fn terminate(&mut self) -> Result<(), LocalPtyError> {
         #[cfg(unix)]
-        self.process_tree
-            .terminate(self.master.process_group_leader())
-            .map_err(LocalPtyError::ProcessTree)?;
+        {
+            let foreground = self.master.process_group_leader();
+            let child = &mut self.child;
+            self.process_tree
+                .terminate(foreground, || {
+                    if let Some(live) = child.as_mut() {
+                        let _ = live.try_wait();
+                    }
+                })
+                .map_err(LocalPtyError::ProcessTree)?;
+        }
         #[cfg(windows)]
         self.process_tree
             .terminate()
             .map_err(LocalPtyError::ProcessTree)?;
-        self.child.wait()?;
         Ok(())
     }
 
     #[must_use]
     pub fn process_id(&self) -> Option<u32> {
-        self.child.process_id()
+        self.child.as_ref().and_then(|child| child.process_id())
     }
 }
 
 impl Drop for PtySession {
     fn drop(&mut self) {
-        #[cfg(unix)]
-        let _ = self
-            .process_tree
-            .terminate(self.master.process_group_leader());
-        #[cfg(windows)]
-        let _ = self.process_tree.terminate();
+        let _ = self.terminate();
+        if let Some(child) = self.child.take() {
+            reap_child(child);
+        }
+    }
+}
+
+fn reap_child(child: Box<dyn Child + Send + Sync>) {
+    reap_child_with(child, |task| {
+        std::thread::Builder::new()
+            .name("cshell-pty-reaper".to_owned())
+            .spawn(task)
+            .map(|_| ())
+    });
+}
+
+fn reap_child_with(
+    mut child: Box<dyn Child + Send + Sync>,
+    spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+) {
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return;
+    }
+    // A terminating child can outlive the close path. Keep its wait handle
+    // without holding a session lock, and reclaim it synchronously if the OS
+    // refuses to create a helper reaper thread.
+    let pending = std::sync::Arc::new(std::sync::Mutex::new(Some(child)));
+    let worker_pending = std::sync::Arc::clone(&pending);
+    let handoff = spawn(Box::new(move || {
+        let child = worker_pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(mut child) = child {
+            let _ = child.wait();
+        }
+    }));
+    if handoff.is_err()
+        && let Some(mut child) = pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    {
+        let _ = child.wait();
     }
 }
 
@@ -705,6 +786,120 @@ mod tests {
         loop {
             file.write_all(b"x").unwrap();
             file.flush().unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn reap_child_falls_back_to_synchronous_wait_when_reaper_thread_spawn_fails() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        #[derive(Debug)]
+        struct FakeKiller;
+        impl portable_pty::ChildKiller for FakeKiller {
+            fn kill(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
+                Box::new(Self)
+            }
+        }
+
+        #[derive(Debug)]
+        struct FakeChild {
+            waits: Arc<AtomicUsize>,
+        }
+        impl portable_pty::ChildKiller for FakeChild {
+            fn kill(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
+                Box::new(FakeKiller)
+            }
+        }
+        impl portable_pty::Child for FakeChild {
+            fn try_wait(&mut self) -> std::io::Result<Option<portable_pty::ExitStatus>> {
+                Ok(None)
+            }
+            fn wait(&mut self) -> std::io::Result<portable_pty::ExitStatus> {
+                self.waits.fetch_add(1, Ordering::AcqRel);
+                Ok(portable_pty::ExitStatus::with_exit_code(0))
+            }
+            fn process_id(&self) -> Option<u32> {
+                Some(42)
+            }
+            #[cfg(windows)]
+            fn as_raw_handle(&self) -> Option<std::os::windows::io::RawHandle> {
+                None
+            }
+        }
+
+        let waits = Arc::new(AtomicUsize::new(0));
+        super::reap_child_with(
+            Box::new(FakeChild {
+                waits: Arc::clone(&waits),
+            }),
+            |_task| {
+                Err(std::io::Error::other(
+                    "injected EAGAIN reaper spawn failure",
+                ))
+            },
+        );
+        assert_eq!(
+            waits.load(Ordering::Acquire),
+            1,
+            "failed reaper thread spawn must reclaim the child handle and wait synchronously"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unguarded_terminate_kills_same_pgid_descendant_after_group_leader_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("bg.pid");
+        let command = format!(
+            "sleep 30 </dev/null >/dev/null 2>&1 & echo $! > '{}'; exit 0",
+            pid_file.display()
+        );
+        let profile = LocalProfile {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), command],
+            ..LocalProfile::platform_default()
+        };
+        let mut session = PtySession::spawn(&profile, TerminalSize::cells(24, 80)).unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let bg_pid: libc::pid_t = loop {
+            if let Ok(raw) = std::fs::read_to_string(&pid_file)
+                && let Ok(parsed) = raw.trim().parse::<libc::pid_t>()
+                && parsed > 0
+            {
+                break parsed;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for background child PID"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+
+        // Give the direct `/bin/sh` leader time to exit as a zombie while `sleep` stays alive
+        // in the same PGID; do NOT call `try_wait()` before `terminate()`.
+        std::thread::sleep(Duration::from_millis(100));
+        session.terminate().unwrap();
+
+        let kill_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if !crate::unix_process_tree::pid_alive(bg_pid) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < kill_deadline,
+                "same-PGID background process {bg_pid} survived terminate() after leader exit"
+            );
             std::thread::sleep(Duration::from_millis(20));
         }
     }

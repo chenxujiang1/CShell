@@ -13,7 +13,8 @@ use zeroize::Zeroize;
 
 pub const PROTOCOL_MAJOR: u32 = 1;
 pub const SFTP_UPLOAD_DIRECTORY_MINOR: u32 = 83;
-pub const PROTOCOL_MINOR: u32 = SFTP_UPLOAD_DIRECTORY_MINOR;
+pub const DISCOVERED_LOCAL_SHELL_LAUNCH_MINOR: u32 = 84;
+pub const PROTOCOL_MINOR: u32 = DISCOVERED_LOCAL_SHELL_LAUNCH_MINOR;
 pub const TERMINAL_FRAME_SCHEMA_VERSION: u32 = 2;
 pub const MAX_TERMINAL_HYPERLINK_URI_BYTES: usize = MAX_HYPERLINK_URI_BYTES;
 pub const MAX_LOG_PAGE_ROWS: usize = 4096;
@@ -25,6 +26,70 @@ pub const MAX_HISTORY_SEARCH_SCAN_LINES: usize = 4096;
 pub const MAX_HISTORY_SEARCH_MATCHES: usize = 4096;
 
 pub mod features {
+    /// Feature bits that identify a request handled by the session service.
+    /// Desktop lifetime leases and transport modifiers are negotiated separately.
+    pub const SESSION_SERVICE_FEATURES: u64 = FULL_FRAME_RECOVERY
+        | LOG_PAGING
+        | TERMINAL_CONTROL
+        | COMPOSE_INPUT
+        | QUICK_COMMAND_CONTROL
+        | HOST_GROUP_CONTROL
+        | TASK_CONTROL
+        | TASK_PLAN_CONTROL
+        | TASK_RESULTS
+        | TASK_UPLOADS
+        | TASK_DOWNLOADS
+        | MIXED_TASK_CONTROL
+        | MIXED_FILE_REPAIR
+        | HISTORY_SEARCH
+        | PROFILE_CONTROL
+        | SSH_PROFILE_TARGET
+        | SSH_PROFILE_SESSION
+        | SSH_PROFILE_AUTH
+        | SSH_HOST_KEY_IMPORT
+        | SSH_PROFILE_ROUTE
+        | LOCAL_PROFILE
+        | LOCAL_LAUNCH_OPTIONS
+        | WORKSPACE_CONTROL
+        | SFTP_CONTROL
+        | CLIPBOARD_CONTROL
+        | HOST_CLIPBOARD_POLICY
+        | VAULT_CONTROL
+        | VAULT_SESSION_STATE
+        | AUTOMATIC_CLIPBOARD
+        | PROFILE_CONNECTION_IMPORT
+        | PROFILE_TRANSFER
+        | OPENSSH_EXPORT
+        | CREDENTIAL_PACKAGE
+        | THEME_TRANSFER
+        | SSH_SESSION_STATUS
+        | MIXED_RESULTS
+        | TASK_OUTPUT_ANALYSIS
+        | TASK_OUTPUT_SEARCH
+        | TASK_OUTPUT_MERGE
+        | TASK_OUTPUT_ARCHIVE
+        | MIXED_TASK_RETRY
+        | MIXED_ROLLOUT
+        | QUICK_TASK_TEMPLATES
+        | OUTPUT_WORKSPACE
+        | FILE_PUBLICATION
+        | SFTP_BROWSER_QUEUE
+        | SFTP_DIRECTORY_CURSOR
+        | SFTP_VERIFIED_QUEUE
+        | SFTP_LIVE_CONTROL
+        | ZMODEM
+        | TERMINAL_SCROLLBACK
+        | SFTP_WORKSPACE
+        | TUNNEL_CONTROL
+        | DEDICATED_TUNNELS
+        | HOST_CA_CONTROL
+        | SSH_PROVIDER_CONTROL
+        | TERMINAL_TOOLS
+        | PROFILE_BATCH
+        | TERMINAL_POLICIES
+        | TERMINAL_CONTEXT_LAUNCH
+        | SCRIPT_CONTROL;
+
     pub const TERMINAL_SCROLLBACK: u64 = 1 << 63;
     pub const ZMODEM: u64 = 1 << 62;
     pub const FULL_FRAME_RECOVERY: u64 = 1 << 0;
@@ -849,6 +914,8 @@ pub struct SessionSummary {
     pub can_duplicate_ssh_channel: bool,
     #[prost(message, optional, tag = "9")]
     pub ssh_target: Option<SessionSshTarget>,
+    #[prost(message, optional, tag = "10")]
+    pub local_target: Option<SessionLocalTarget>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -857,6 +924,15 @@ pub struct SessionSshTarget {
     pub route: Vec<String>,
     #[prost(fixed64, tag = "2")]
     pub transport_generation: u64,
+}
+
+/// Launch-time local shell metadata captured by the daemon when the session was spawned.
+#[derive(Clone, PartialEq, Message)]
+pub struct SessionLocalTarget {
+    #[prost(string, tag = "1")]
+    pub program: String,
+    #[prost(string, optional, tag = "2")]
+    pub wsl_distro: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -877,6 +953,10 @@ pub struct SessionCreateRequest {
     /// exclusive with profile_id and local_launch. Never replays authentication.
     #[prost(bytes = "vec", optional, tag = "5")]
     pub source_ssh_session_id: Option<Vec<u8>>,
+    /// Launch a discovered local shell directly without saving a Profile.
+    /// Mutually exclusive with profile_id, local_launch, source_ssh_session_id and jump_override.
+    #[prost(string, optional, tag = "8")]
+    pub local_shell_program: Option<String>,
 }
 
 /// Transient overrides for one saved Local Profile launch. Never persisted.
@@ -2729,5 +2809,38 @@ mod tests {
             page.validate(),
             Err(LogPageCodecError::InvalidStyleSpan { line_id: 1 })
         ));
+    }
+
+    #[test]
+    fn session_summary_local_target_round_trip_and_legacy_decode() {
+        use super::{SessionLocalTarget, SessionSummary};
+        let session_id = SessionId::new().as_uuid().as_bytes().to_vec();
+        let with_local = SessionSummary {
+            session_id: session_id.clone(),
+            title: "Ubuntu WSL".into(),
+            running: true,
+            generation: 5,
+            profile_id: None,
+            terminal_detail: String::new(),
+            reconnecting: false,
+            can_duplicate_ssh_channel: false,
+            ssh_target: None,
+            local_target: Some(SessionLocalTarget {
+                program: r"C:\Windows\System32\wsl.exe".into(),
+                wsl_distro: Some("Ubuntu-24.04".into()),
+            }),
+        };
+        let encoded = with_local.encode_to_vec();
+        let decoded = SessionSummary::decode(encoded.as_slice()).unwrap();
+        assert_eq!(decoded, with_local);
+
+        // Legacy summaries without tag 10 decode with `local_target == None`.
+        let legacy = SessionSummary {
+            local_target: None,
+            ..with_local
+        };
+        let decoded_legacy = SessionSummary::decode(legacy.encode_to_vec().as_slice()).unwrap();
+        assert!(decoded_legacy.local_target.is_none());
+        assert_eq!(decoded_legacy.session_id, session_id);
     }
 }

@@ -48,7 +48,8 @@ pub use profile::{
     MAX_TERMINAL_FONT_PIXELS, MIN_TERMINAL_FONT_PIXELS, ProfileFolder, ProfileKind, ProfileRecord,
     ResolvedField, ResolvedTerminalSettings, SettingSource, SshAgentBackend, SshAuthMethod,
     SshAuthStep, SshConnectionOptions, SshConnectionRecord, SshRoute, TerminalDefaults,
-    TerminalOverrides, reserved_local_environment_name,
+    TerminalOverrides, extract_wsl_distro_from_args, is_wsl_program,
+    reserved_local_environment_name,
 };
 pub use state::{ConnectionState, TargetState, TaskState};
 pub use tasks::*;

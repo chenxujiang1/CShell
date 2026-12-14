@@ -1,14 +1,4 @@
 use super::*;
-pub(crate) fn failure_count(rows: &[MixedTargetRun]) -> usize {
-    rows.iter()
-        .filter(|row| {
-            matches!(
-                row.state,
-                MixedTaskState::Failed | MixedTaskState::Unknown | MixedTaskState::TimedOut
-            )
-        })
-        .count()
-}
 fn stopped(reason: TaskStopReason) -> MixedRolloutStop {
     match reason {
         TaskStopReason::TotalTimeout => MixedRolloutStop::TotalTimeout,
@@ -25,6 +15,10 @@ impl MixedTaskRunner {
         snapshot: &MixedTaskSnapshot,
         reason: MixedRolloutStop,
     ) -> Result<(), TaskRepositoryError> {
+        // Persist the parent rollout stop reason before closing Pending targets so
+        // an interrupted cancellation never degrades into Restarted on recovery.
+        self.rollout_action(snapshot, MixedRolloutAction::Stop(reason), None)
+            .await?;
         let (_, rows) = self
             .repository
             .load_mixed_task(snapshot.id())
@@ -43,16 +37,14 @@ impl MixedTaskRunner {
                     .await?;
             }
         }
-        self.rollout_action(snapshot, MixedRolloutAction::Stop(reason), None)
-            .await?;
         Ok(())
     }
-    pub async fn rollout_action(
+    pub(super) async fn commit_rollout_action(
         &self,
         snapshot: &MixedTaskSnapshot,
         action: MixedRolloutAction,
         expected: Option<u64>,
-    ) -> Result<MixedRolloutProgress, TaskRepositoryError> {
+    ) -> Result<MixedTargetRun, TaskRepositoryError> {
         let row = self
             .load(snapshot, snapshot.targets().targets()[0].id)
             .await?;
@@ -79,14 +71,24 @@ impl MixedTaskRunner {
         }) {
             return Err(TaskRepositoryError::Conflict);
         }
+        self.commit(snapshot, &row, MixedTargetAction::Rollout(action))
+            .await
+    }
+    pub async fn rollout_action(
+        &self,
+        snapshot: &MixedTaskSnapshot,
+        action: MixedRolloutAction,
+        expected: Option<u64>,
+    ) -> Result<MixedRolloutProgress, TaskRepositoryError> {
         let row = self
-            .commit(snapshot, &row, MixedTargetAction::Rollout(action))
+            .commit_rollout_action(snapshot, action, expected)
             .await?;
         row.rollout.ok_or(TaskRepositoryError::Corrupt)
     }
     pub(super) async fn run_rollout(
         &self,
         snapshot: MixedTaskSnapshot,
+        rows: Vec<MixedTargetRun>,
         cancel: TaskCancellation,
     ) -> Result<(), TaskRepositoryError> {
         let policy = snapshot
@@ -97,35 +99,22 @@ impl MixedTaskRunner {
             .ok_or(TaskRepositoryError::Corrupt)?
             .clone();
         let batches = mixed_rollout_batches(&snapshot);
-        let (_, rows) = self
-            .repository
-            .load_mixed_task(snapshot.id())
-            .await?
-            .ok_or(TaskRepositoryError::Missing)?;
-        let current = rows[0]
-            .rollout
-            .as_ref()
-            .ok_or(TaskRepositoryError::Corrupt)?;
-        if policy
-            .failure_limit
-            .is_some_and(|limit| failure_count(&rows) >= usize::from(limit))
+        let now = self
+            .clock
+            .now_ms()
+            .map_err(|_| TaskRepositoryError::Unavailable)?;
+        let (first, revision) = preflight_mixed_rollout_start(&snapshot, &rows, now)?;
+        let action = if rows
+            .first()
+            .and_then(|row| row.rollout.as_ref())
+            .is_some_and(|progress| progress.stage == MixedRolloutStage::Finished)
         {
-            return Err(TaskRepositoryError::Conflict);
-        }
-        let pending_batch = batches
-            .iter()
-            .position(|batch| {
-                rows.iter()
-                    .any(|row| row.state == MixedTaskState::Pending && batch.contains(&row.host_id))
-            })
-            .ok_or(TaskRepositoryError::Conflict)?;
-        let first = pending_batch.min(current.next_batch);
+            MixedRolloutAction::ResumeRepaired { batch: first }
+        } else {
+            MixedRolloutAction::Start { batch: first }
+        };
         let mut progress = self
-            .rollout_action(
-                &snapshot,
-                MixedRolloutAction::Start { batch: first },
-                Some(current.revision),
-            )
+            .rollout_action(&snapshot, action, Some(revision))
             .await?;
         while progress.next_batch < batches.len() {
             let now = self
@@ -141,10 +130,6 @@ impl MixedTaskRunner {
                     .await?;
                 return Ok(());
             }
-            if progress.not_before_ms > now {
-                tokio::select! {biased;_ = cancel.cancelled()=>{},_ = tokio::time::sleep(Duration::from_millis((progress.not_before_ms-now).min(deadline-now)))=>{}}
-                continue;
-            }
             let batch_index = progress.next_batch;
             let batch = &batches[batch_index];
             let (_, rows) = self
@@ -152,6 +137,23 @@ impl MixedTaskRunner {
                 .load_mixed_task(snapshot.id())
                 .await?
                 .ok_or(TaskRepositoryError::Missing)?;
+            let now = self
+                .clock
+                .now_ms()
+                .map_err(|_| TaskRepositoryError::Unavailable)?;
+            if now >= deadline {
+                cancel.cancel(TaskStopReason::TotalTimeout);
+            }
+            if cancel.reason().is_some() {
+                continue;
+            }
+            let has_pending = rows
+                .iter()
+                .any(|row| row.state == MixedTaskState::Pending && batch.contains(&row.host_id));
+            if has_pending && progress.not_before_ms > now {
+                tokio::select! {biased;_ = cancel.cancelled()=>{},_ = tokio::time::sleep(Duration::from_millis((progress.not_before_ms-now).min(deadline-now)))=>{}}
+                continue;
+            }
             if policy
                 .failure_limit
                 .is_some_and(|limit| failure_count(&rows) >= usize::from(limit))
@@ -209,23 +211,36 @@ impl MixedTaskRunner {
                     }
                     None => break,
                 }
-                if error.is_none() {
-                    match self.repository.load_mixed_task(snapshot.id()).await {
-                        Ok(Some((_, rows))) => {
-                            if policy
-                                .failure_limit
-                                .is_some_and(|limit| failure_count(&rows) >= usize::from(limit))
-                            {
-                                cancel.cancel(TaskStopReason::FailureThreshold);
+                if error.is_none()
+                    && cancel.reason().is_none()
+                    && let Some(limit) = policy.failure_limit
+                {
+                    let load = self.repository.load_mixed_task(snapshot.id());
+                    tokio::pin!(load);
+                    let loaded = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => None,
+                        _ = &mut timer => {
+                            cancel.cancel(TaskStopReason::TotalTimeout);
+                            None
+                        }
+                        loaded = &mut load => Some(loaded),
+                    };
+                    if let Some(loaded) = loaded {
+                        match loaded {
+                            Ok(Some((_, rows))) => {
+                                if failure_count(&rows) >= usize::from(limit) {
+                                    cancel.cancel(TaskStopReason::FailureThreshold);
+                                }
                             }
-                        }
-                        Ok(None) => {
-                            error = Some(TaskRepositoryError::Missing);
-                            cancel.cancel(TaskStopReason::OutputFailure);
-                        }
-                        Err(failure) => {
-                            error = Some(failure);
-                            cancel.cancel(TaskStopReason::OutputFailure);
+                            Ok(None) => {
+                                error = Some(TaskRepositoryError::Missing);
+                                cancel.cancel(TaskStopReason::OutputFailure);
+                            }
+                            Err(failure) => {
+                                error = Some(failure);
+                                cancel.cancel(TaskStopReason::OutputFailure);
+                            }
                         }
                     }
                 }
@@ -250,6 +265,11 @@ impl MixedTaskRunner {
                 .load_mixed_task(snapshot.id())
                 .await?
                 .ok_or(TaskRepositoryError::Missing)?;
+            if let Some(reason) = cancel.reason() {
+                self.stop_rollout_pending(&snapshot, stopped(reason))
+                    .await?;
+                return Ok(());
+            }
             if batch_index == 0
                 && policy.canary_count != 0
                 && rows
@@ -268,6 +288,14 @@ impl MixedTaskRunner {
                     None,
                 )
                 .await?;
+            if progress.stage == MixedRolloutStage::Finished {
+                return Ok(());
+            }
+            if let Some(reason) = cancel.reason() {
+                self.stop_rollout_pending(&snapshot, stopped(reason))
+                    .await?;
+                return Ok(());
+            }
             if progress.stage == MixedRolloutStage::Paused {
                 return Ok(());
             }

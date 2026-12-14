@@ -341,6 +341,9 @@ pub struct Term<T> {
 
     /// Config directly for the terminal.
     config: Config,
+
+    /// Monotonic count of hard terminal resets (`RIS` / `ESC c`).
+    reset_count: u64,
 }
 
 /// Configuration options for the [`Term`].
@@ -459,6 +462,7 @@ impl<T> Term<T> {
             selection: Default::default(),
             title: Default::default(),
             mode: Default::default(),
+            reset_count: 0,
         }
     }
 
@@ -701,6 +705,20 @@ impl<T> Term<T> {
     /// Access to the raw grid data structure.
     pub fn grid(&self) -> &Grid<Cell> {
         &self.grid
+    }
+
+    /// Access to primary scrollback, including while the alternate screen is active.
+    pub fn primary_grid(&self) -> &Grid<Cell> {
+        if self.mode.contains(TermMode::ALT_SCREEN) {
+            &self.inactive_grid
+        } else {
+            &self.grid
+        }
+    }
+
+    /// Number of hard terminal resets (`RIS` / `ESC c`) processed by this terminal.
+    pub fn reset_count(&self) -> u64 {
+        self.reset_count
     }
 
     /// Mutable access to the raw grid data structure.
@@ -1994,6 +2012,7 @@ impl<T: EventListener> Handler for Term<T> {
         self.mode.insert(TermMode::default());
 
         self.event_proxy.send_event(Event::CursorBlinkingChange);
+        self.reset_count = self.reset_count.wrapping_add(1);
         self.mark_fully_damaged();
     }
 

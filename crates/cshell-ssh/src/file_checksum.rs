@@ -1,10 +1,24 @@
 //! Bounded read-only commands on an authenticated, non-PTY channel.
 use super::*;
+
+/// Constant probe with zero user input that succeeds only when the remote login
+/// shell supports POSIX `VAR=VAL` prefix assignments and POSIX `'\''` quoting.
+pub const POSIX_SHELL_PROBE_COMMAND: &str = "LC_ALL=C printf '%s' 'CSHELL_POSIX_'\\''SHELL_OK'";
+pub const POSIX_SHELL_PROBE_EXPECTED: &[u8] = b"CSHELL_POSIX_'SHELL_OK";
+
 impl RusshClient {
     pub async fn file_checksum_probe(&self, path: &str, nonce: &[u8]) -> bool {
         let Some(path) = quote_path(path) else {
             return false;
         };
+        if self
+            .checksum_command(POSIX_SHELL_PROBE_COMMAND.to_owned(), Duration::from_secs(3))
+            .await
+            .as_deref()
+            != Some(POSIX_SHELL_PROBE_EXPECTED)
+        {
+            return false;
+        }
         self.checksum_command(format!("LC_ALL=C cat -- {path}"), Duration::from_secs(3))
             .await
             .as_deref()
@@ -70,8 +84,9 @@ pub(super) fn parse_sha256(output: &[u8]) -> Option<[u8; 32]> {
     }
     let mut digest = [0; 32];
     for (index, pair) in output[..64].chunks_exact(2).enumerate() {
-        let text = std::str::from_utf8(pair).ok()?;
-        digest[index] = u8::from_str_radix(text, 16).ok()?;
+        let high = char::from(pair[0]).to_digit(16)? as u8;
+        let low = char::from(pair[1]).to_digit(16)? as u8;
+        digest[index] = (high << 4) | low;
     }
     Some(digest)
 }
@@ -87,5 +102,7 @@ mod tests {
         assert_eq!(parse_sha256(good.as_bytes()), Some([0xab; 32]));
         assert!(parse_sha256(format!("banner\n{good}").as_bytes()).is_none());
         assert!(parse_sha256(format!("{}  file\n", "ab".repeat(32)).as_bytes()).is_none());
+        assert!(parse_sha256(format!("+a{}  -\n", "ab".repeat(31)).as_bytes()).is_none());
+        assert!(parse_sha256(format!("é{}  -\n", "ab".repeat(31)).as_bytes()).is_none());
     }
 }

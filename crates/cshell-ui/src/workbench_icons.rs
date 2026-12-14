@@ -9,6 +9,8 @@ pub enum Icon {
     Reconnect,
     Close,
     Terminal,
+    TerminalAdd,
+    ChevronDown,
     Sessions,
     Key,
     Folder,
@@ -60,6 +62,23 @@ pub fn paint(painter: &Painter, center: Pos2, icon: Icon, color: Color32) {
             line((-4.0, -2.5), (-1.0, 0.0));
             line((-1.0, 0.0), (-4.0, 2.5));
             line((1.0, 3.0), (4.0, 3.0));
+        }
+        Icon::TerminalAdd => {
+            painter.rect_stroke(
+                Rect::from_center_size(p(-1.5, -0.5), vec2(14.0, 12.0)),
+                2.0,
+                s,
+                egui::StrokeKind::Inside,
+            );
+            line((-5.5, -2.8), (-2.8, -0.5));
+            line((-2.8, -0.5), (-5.5, 1.8));
+            line((-1.2, 2.2), (1.4, 2.2));
+            line((3.5, 4.5), (8.5, 4.5));
+            line((6.0, 2.0), (6.0, 7.0));
+        }
+        Icon::ChevronDown => {
+            line((-3.5, -1.5), (0.0, 2.2));
+            line((0.0, 2.2), (3.5, -1.5));
         }
         Icon::Connect => {
             line((-7.0, 0.0), (6.0, 0.0));

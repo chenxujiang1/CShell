@@ -54,6 +54,7 @@ fn render_broadcast_preview() {
             tab_id: tab,
             profile_id: Some(id),
             title: format!("host-{index}"),
+            local_program: None,
         });
     }
     doc.tab_groups[0].active_tab = Some(f.tabs[0]);

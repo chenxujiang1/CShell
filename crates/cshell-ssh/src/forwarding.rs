@@ -239,10 +239,7 @@ impl RusshClient {
             }
         };
         if route_replaced {
-            let _ = self
-                .session
-                .cancel_tcpip_forward(address.clone(), u32::from(port))
-                .await;
+            // Never cancel the active remote forward that owns `(address, port)` on the server.
             return Err(SshError::InvalidForwardConfig(
                 "remote forwarding address and port are already active".to_owned(),
             ));
@@ -298,7 +295,13 @@ async fn run_direct_listener(
         tokio::select! {
             _ = &mut shutdown => break,
             accepted = listener.accept() => {
-                let (socket, peer) = accepted.map_err(SshError::ForwardIo)?;
+                let (socket, peer) = match accepted {
+                    Ok(pair) => pair,
+                    Err(_) => {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        continue;
+                    }
+                };
                 let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else { continue };
                 let client = Arc::clone(&client);
                 let host = target_host.clone();
@@ -337,7 +340,13 @@ async fn run_dynamic_listener(
         tokio::select! {
             _ = &mut shutdown => break,
             accepted = listener.accept() => {
-                let (mut socket, peer) = accepted.map_err(SshError::ForwardIo)?;
+                let (mut socket, peer) = match accepted {
+                    Ok(pair) => pair,
+                    Err(_) => {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        continue;
+                    }
+                };
                 let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else { continue };
                 let client = Arc::clone(&client);
                 connections.spawn(async move {

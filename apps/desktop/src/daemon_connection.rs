@@ -7,8 +7,8 @@ use cshell_ipc::{
     LogPageRequest as IpcLogPageRequest, RuntimePaths, SessionFailureCode, SnapshotCodecError,
     SubscriptionClientError, TerminalControlCodecError, TerminalControlResponse,
     TerminalControlStatus, TerminalInputRequest, TerminalResizeRequest,
-    TerminalSubscriptionReplica, client_handshake, envelope, features, read_envelope, transport,
-    write_envelope,
+    TerminalSubscriptionReplica, client_handshake, decode_fixed_hex, envelope, features,
+    read_envelope, transport, write_envelope,
 };
 use cshell_render::{
     LogPage as RenderLogPage, LogPageRequest as RenderLogPageRequest, LogRow as RenderLogRow,
@@ -61,11 +61,14 @@ pub struct DesktopDaemonView {
     pub(crate) input_epoch: ConnectionId,
     pub(crate) input_security: DesktopInputSecurity,
     pub(crate) compose_supported: bool,
+    pub(crate) discovered_local_shell_supported: bool,
+    pub(crate) protocol_negotiated: bool,
     pub connected: bool,
     pub detail: String,
     pub snapshot: Option<Arc<FrameSnapshot>>,
     pub session_id: Option<SessionId>,
     pub session_title: Option<String>,
+    pub session_local_target: Option<cshell_ipc::SessionLocalTarget>,
     pub log_page: Option<Arc<RenderLogPage>>,
     pub log_page_terminal_history: bool,
     pub(crate) log_page_epoch: u64,
@@ -84,8 +87,15 @@ pub struct DesktopDaemonView {
     pub close_error: Option<String>,
 }
 
+static NEXT_CONNECTION_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_connection_id() -> u64 {
+    NEXT_CONNECTION_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 #[derive(Debug)]
 pub struct DesktopDaemonConnection {
+    id: u64,
     shared: Arc<Mutex<DesktopDaemonView>>,
     shutdown: tokio::sync::watch::Sender<bool>,
     log_requests: tokio::sync::watch::Sender<Option<DesktopLogPageRequest>>,
@@ -107,6 +117,7 @@ pub(crate) enum DesktopSessionAction {
     Attach(SessionId),
     Idle,
     NewDefault,
+    NewLocalShell(String),
 }
 
 impl std::fmt::Debug for DesktopSessionAction {
@@ -121,6 +132,7 @@ impl std::fmt::Debug for DesktopSessionAction {
             Self::CloseView(..) => "CloseView",
             Self::Idle => "Idle",
             Self::NewDefault => "NewDefault",
+            Self::NewLocalShell(_) => "NewLocalShell",
         })
     }
 }
@@ -249,12 +261,12 @@ impl DesktopConnectionConfig {
         let session_id = std::env::var("CSHELL_SESSION_ID_HEX")
             .ok()
             .map(|value| {
-                decode_hex::<16>(&value).map(SessionId::from_bytes).ok_or(
-                    DesktopConnectionError::InvalidHex {
+                decode_fixed_hex::<16>(&value)
+                    .map(SessionId::from_bytes)
+                    .ok_or(DesktopConnectionError::InvalidHex {
                         name: "CSHELL_SESSION_ID_HEX",
                         expected: 16,
-                    },
-                )
+                    })
             })
             .transpose()?;
         let source = if let Some(endpoint) = std::env::var_os("CSHELL_IPC_ENDPOINT") {
@@ -358,10 +370,16 @@ impl DesktopConnectionConfig {
 }
 
 impl DesktopDaemonConnection {
+    #[must_use]
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
     #[cfg(test)]
     pub(crate) fn for_view_test(view: DesktopDaemonView) -> Self {
         let shared = Arc::new(Mutex::new(view));
         Self {
+            id: next_connection_id(),
             input: DesktopInputSender::new(shared.clone(), tokio::sync::mpsc::channel(1).0),
             shared,
             shutdown: tokio::sync::watch::channel(false).0,
@@ -372,6 +390,54 @@ impl DesktopDaemonConnection {
             worker: None,
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn for_shared_view_test(
+        shared: Arc<Mutex<DesktopDaemonView>>,
+    ) -> (
+        Self,
+        tokio::sync::watch::Receiver<Option<DesktopSessionAction>>,
+    ) {
+        let (open_requests, open_rx) = tokio::sync::watch::channel(None);
+        (
+            Self {
+                id: next_connection_id(),
+                input: DesktopInputSender::new(shared.clone(), tokio::sync::mpsc::channel(1).0),
+                shared,
+                shutdown: tokio::sync::watch::channel(false).0,
+                log_requests: tokio::sync::watch::channel(None).0,
+                history_search_requests: tokio::sync::watch::channel(None).0,
+                resize_requests: tokio::sync::watch::channel(None).0,
+                open_requests,
+                worker: None,
+            },
+            open_rx,
+        )
+    }
+    #[cfg(test)]
+    pub(crate) fn for_input_test(
+        shared: Arc<Mutex<DesktopDaemonView>>,
+    ) -> (
+        Self,
+        tokio::sync::mpsc::Receiver<crate::daemon_input::QueuedDesktopInput>,
+    ) {
+        let (input_tx, input_rx) = tokio::sync::mpsc::channel(8);
+        (
+            Self {
+                id: next_connection_id(),
+                input: DesktopInputSender::new(shared.clone(), input_tx),
+                shared,
+                shutdown: tokio::sync::watch::channel(false).0,
+                log_requests: tokio::sync::watch::channel(None).0,
+                history_search_requests: tokio::sync::watch::channel(None).0,
+                resize_requests: tokio::sync::watch::channel(None).0,
+                open_requests: tokio::sync::watch::channel(None).0,
+                worker: None,
+            },
+            input_rx,
+        )
+    }
+
     #[cfg(test)]
     pub fn start(config: DesktopConnectionConfig) -> Result<Self, DesktopConnectionError> {
         Self::start_mode(config, false)
@@ -420,6 +486,7 @@ impl DesktopDaemonConnection {
             })
             .map_err(DesktopConnectionError::Thread)?;
         Ok(Self {
+            id: next_connection_id(),
             input: DesktopInputSender::new(Arc::clone(&shared), input_requests),
             shared,
             shutdown,
@@ -547,6 +614,14 @@ impl DesktopDaemonConnection {
     }
 
     pub fn new_default_shell(&self) -> bool {
+        self.start_local_shell_action(DesktopSessionAction::NewDefault)
+    }
+
+    pub fn new_local_shell(&self, program: String) -> bool {
+        self.start_local_shell_action(DesktopSessionAction::NewLocalShell(program))
+    }
+
+    fn start_local_shell_action(&self, action: DesktopSessionAction) -> bool {
         let mut view = self
             .shared
             .lock()
@@ -554,10 +629,7 @@ impl DesktopDaemonConnection {
         if view.close_pending.is_some() {
             return false;
         }
-        let sent = self
-            .open_requests
-            .send(Some(DesktopSessionAction::NewDefault))
-            .is_ok();
+        let sent = self.open_requests.send(Some(action)).is_ok();
         if sent {
             view.invalidate_input();
             view.session_opening = true;
@@ -1073,10 +1145,15 @@ async fn connect_once(
     )
     .await
     .map_err(|_| DesktopConnectionError::IpcSetupTimeout)??;
-    shared
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .compose_supported = negotiated.feature_bits & features::COMPOSE_INPUT != 0;
+    {
+        let mut view = shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        view.compose_supported = negotiated.feature_bits & features::COMPOSE_INPUT != 0;
+        view.discovered_local_shell_supported =
+            negotiated.protocol_minor >= cshell_ipc::DISCOVERED_LOCAL_SHELL_LAUNCH_MINOR;
+        view.protocol_negotiated = true;
+    }
     if config.request_log_pages && negotiated.feature_bits & features::LOG_PAGING == 0 {
         return Err(DesktopConnectionError::LogPagingNotNegotiated);
     }
@@ -1099,6 +1176,7 @@ async fn connect_once(
             view.session_id = None;
             view.session_profile_id = None;
             view.session_title = None;
+            view.session_local_target = None;
             view.snapshot = None;
             view.log_page = None;
             view.history_search = None;
@@ -1236,6 +1314,7 @@ async fn connect_once(
         view.session_id = None;
         view.session_profile_id = None;
         view.session_title = None;
+        view.session_local_target = None;
         view.session_running = false;
         view.session_reconnecting = false;
         view.session_opening = false;
@@ -1264,7 +1343,12 @@ async fn connect_once(
         }
         _ => None,
     };
-    let (session_id, session_title) = if let Some((profile_id, options, context)) = launch {
+    let (session_id, session_title, session_local_target) = if let Some((
+        profile_id,
+        options,
+        context,
+    )) = launch
+    {
         if options.is_some() && negotiated.feature_bits & features::LOCAL_LAUNCH_OPTIONS == 0 {
             return Err(DesktopConnectionError::ProfileSessionNotNegotiated);
         }
@@ -1408,7 +1492,21 @@ async fn connect_once(
             }
         }
         result?
-    } else if matches!(requested_action, Some(DesktopSessionAction::NewDefault)) {
+    } else if matches!(
+        requested_action,
+        Some(DesktopSessionAction::NewDefault | DesktopSessionAction::NewLocalShell(_))
+    ) {
+        let local_shell_program = match requested_action.as_ref() {
+            Some(DesktopSessionAction::NewLocalShell(program)) => {
+                if negotiated.protocol_minor < cshell_ipc::DISCOVERED_LOCAL_SHELL_LAUNCH_MINOR {
+                    return Err(DesktopConnectionError::ProfileLaunch(
+                        "当前后台服务版本不支持直接选择终端类型，请重启后台服务后重试".into(),
+                    ));
+                }
+                Some(program.clone())
+            }
+            _ => None,
+        };
         write_envelope(
             &mut stream,
             &Envelope {
@@ -1422,6 +1520,7 @@ async fn connect_once(
                         cols: 80,
                         profile_id: None,
                         local_launch: None,
+                        local_shell_program,
                     },
                 )),
                 ..Default::default()
@@ -1439,9 +1538,15 @@ async fn connect_once(
         let Some(envelope::Payload::SessionCreateResponse(response)) = response.payload else {
             return Err(DesktopConnectionError::SessionCreationUncertain);
         };
-        let session = response
-            .session
-            .ok_or(DesktopConnectionError::SessionCreationUncertain)?;
+        let session = match response.session {
+            Some(session) => session,
+            None => {
+                if !response.detail.is_empty() {
+                    return Err(DesktopConnectionError::ProfileLaunch(response.detail));
+                }
+                return Err(DesktopConnectionError::SessionCreationUncertain);
+            }
+        };
         (
             SessionId::from_bytes(
                 session
@@ -1451,6 +1556,7 @@ async fn connect_once(
                     .map_err(|_| DesktopConnectionError::SessionCreationUncertain)?,
             ),
             session.title,
+            session.local_target,
         )
     } else if let Some(DesktopSessionAction::Attach(session_id)) = requested_action.as_ref() {
         discover_or_create_session(&mut stream, &mut request_id, Some(*session_id), false).await?
@@ -1465,7 +1571,7 @@ async fn connect_once(
         )
         .await?
     };
-    update_session(shared, session_id, session_title);
+    update_session(shared, session_id, session_title, session_local_target);
     {
         let mut view = shared
             .lock()
@@ -1621,13 +1727,15 @@ async fn connect_once(
     }
 }
 
+type OpenedSession = (SessionId, String, Option<cshell_ipc::SessionLocalTarget>);
+
 async fn create_terminal_context_session<S>(
     stream: &mut S,
     request_id: &mut u64,
     report: &cshell_application::TerminalResolutionReport,
     rows: u32,
     cols: u32,
-) -> Result<(SessionId, String), DesktopConnectionError>
+) -> Result<OpenedSession, DesktopConnectionError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -1697,7 +1805,7 @@ where
         if id.as_uuid().is_nil() {
             return Err(DesktopConnectionError::InvalidSessionId);
         }
-        Ok((id, session.title))
+        Ok((id, session.title, session.local_target))
     })
     .await
     .map_err(|_| DesktopConnectionError::SessionCreationUncertain)?;
@@ -1711,7 +1819,7 @@ async fn create_ssh_channel_session<S>(
     source: SessionId,
     profile: Option<ProfileId>,
     size: TerminalSize,
-) -> Result<(SessionId, String), DesktopConnectionError>
+) -> Result<OpenedSession, DesktopConnectionError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -1764,7 +1872,7 @@ where
         if session_id.as_uuid().is_nil() || session_id == source {
             return Err(DesktopConnectionError::UnexpectedControlResponse);
         }
-        Ok((session_id, session.title))
+        Ok((session_id, session.title, session.local_target))
     })
     .await
     .map_err(|_| DesktopConnectionError::SessionCreationUncertain)?;
@@ -1783,7 +1891,7 @@ async fn create_saved_profile_session<S>(
     rows: u32,
     cols: u32,
     local_launch: Option<cshell_ipc::LocalLaunchOptions>,
-) -> Result<(SessionId, String), DesktopConnectionError>
+) -> Result<OpenedSession, DesktopConnectionError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -1806,7 +1914,7 @@ async fn create_saved_profile_session_override<S>(
     cols: u32,
     local_launch: Option<cshell_ipc::LocalLaunchOptions>,
     jump_override: Option<&cshell_domain::JumpConnectionOverride>,
-) -> Result<(SessionId, String), DesktopConnectionError>
+) -> Result<OpenedSession, DesktopConnectionError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -1822,6 +1930,7 @@ where
                     connection_diagnostics: crate::connection_diagnostics::requested(),
                     source_ssh_session_id: None,
                     local_launch,
+                    local_shell_program: None,
                     rows,
                     cols,
                     profile_id: Some(profile_id.as_uuid().as_bytes().to_vec()),
@@ -1846,7 +1955,11 @@ where
         .as_slice()
         .try_into()
         .map_err(|_| DesktopConnectionError::InvalidSessionId)?;
-    Ok((SessionId::from_bytes(bytes), session.title))
+    Ok((
+        SessionId::from_bytes(bytes),
+        session.title,
+        session.local_target,
+    ))
 }
 
 fn profile_creation_failure(code: i32, detail: String) -> DesktopConnectionError {
@@ -1880,7 +1993,7 @@ async fn discover_or_create_session<S>(
     request_id: &mut u64,
     preferred: Option<SessionId>,
     allow_fallback: bool,
-) -> Result<(SessionId, String), DesktopConnectionError>
+) -> Result<OpenedSession, DesktopConnectionError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -1944,6 +2057,7 @@ where
                             connection_diagnostics: false,
                             source_ssh_session_id: None,
                             local_launch: None,
+                            local_shell_program: None,
                             rows: 24,
                             cols: 80,
                             profile_id: None,
@@ -1970,7 +2084,11 @@ where
         .as_slice()
         .try_into()
         .map_err(|_| DesktopConnectionError::InvalidSessionId)?;
-    Ok((SessionId::from_bytes(bytes), session.title))
+    Ok((
+        SessionId::from_bytes(bytes),
+        session.title,
+        session.local_target,
+    ))
 }
 
 async fn serve_log_pages_if_enabled(
@@ -2576,7 +2694,12 @@ fn update_terminal_control(
     Ok(())
 }
 
-fn update_session(shared: &Arc<Mutex<DesktopDaemonView>>, id: SessionId, title: String) {
+fn update_session(
+    shared: &Arc<Mutex<DesktopDaemonView>>,
+    id: SessionId,
+    title: String,
+    local_target: Option<cshell_ipc::SessionLocalTarget>,
+) {
     let mut view = shared
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2589,12 +2712,16 @@ fn update_session(shared: &Arc<Mutex<DesktopDaemonView>>, id: SessionId, title: 
         view.log_page = None;
         view.history_search = None;
         view.session_profile_id = None;
+        view.session_local_target = None;
         view.terminal_detail.clear();
         view.session_running = true;
         view.session_reconnecting = false;
     }
     view.session_id = Some(id);
     view.session_title = Some(title);
+    if local_target.is_some() {
+        view.session_local_target = local_target;
+    }
 }
 
 fn update_session_lifecycle(
@@ -2623,6 +2750,9 @@ fn update_session_lifecycle(
                     Ok::<_, DesktopConnectionError>(ProfileId::from_bytes(bytes))
                 })
                 .transpose()?;
+            if session.local_target.is_some() {
+                view.session_local_target = session.local_target.clone();
+            }
             view.session_running = session.running;
             view.session_reconnecting = session.reconnecting;
             if session.running && !session.terminal_detail.is_empty() {
@@ -2647,19 +2777,7 @@ fn update_session_lifecycle(
 fn required_hex<const N: usize>(name: &'static str) -> Result<[u8; N], DesktopConnectionError> {
     let value =
         std::env::var(name).map_err(|_| DesktopConnectionError::MissingEnvironment(name))?;
-    decode_hex::<N>(&value).ok_or(DesktopConnectionError::InvalidHex { name, expected: N })
-}
-
-fn decode_hex<const N: usize>(value: &str) -> Option<[u8; N]> {
-    if value.len() != N * 2 {
-        return None;
-    }
-    let mut decoded = [0_u8; N];
-    for (index, slot) in decoded.iter_mut().enumerate() {
-        let start = index * 2;
-        *slot = u8::from_str_radix(&value[start..start + 2], 16).ok()?;
-    }
-    Some(decoded)
+    decode_fixed_hex::<N>(&value).ok_or(DesktopConnectionError::InvalidHex { name, expected: N })
 }
 
 #[cfg(test)]
@@ -2798,8 +2916,9 @@ mod tests {
     use super::{
         DesktopConnectionConfig, DesktopDaemonConnection, DesktopEndpointSource,
         DesktopHistorySearchRequest, DesktopLogPageRequest, ResolvedDesktopEndpoint,
-        convert_log_page, create_saved_profile_session, decode_hex, discover_or_create_session,
-        log_page_loop, serve_history_search_if_enabled, update_terminal_control,
+        convert_log_page, create_saved_profile_session, decode_fixed_hex,
+        discover_or_create_session, log_page_loop, serve_history_search_if_enabled,
+        update_terminal_control,
     };
     use cshell_domain::{InputAction, ProfileId, SessionId, TerminalSize};
     use cshell_ipc::{
@@ -2837,6 +2956,7 @@ mod tests {
         let (input, _input_receiver) = tokio::sync::mpsc::channel(1);
         let (open_requests, mut requests) = tokio::sync::watch::channel(None);
         let connection = DesktopDaemonConnection {
+            id: super::next_connection_id(),
             input: crate::daemon_input::DesktopInputSender::new(shared.clone(), input),
             shared,
             shutdown: tokio::sync::watch::channel(false).0,
@@ -2875,6 +2995,7 @@ mod tests {
             ..Default::default()
         }));
         let connection = DesktopDaemonConnection {
+            id: super::next_connection_id(),
             input: crate::daemon_input::DesktopInputSender::new(
                 shared.clone(),
                 tokio::sync::mpsc::channel(1).0,
@@ -3087,7 +3208,10 @@ mod tests {
         app.current_workspace_tab = Some(tab);
         // Close before a metadata handshake/list has completed.
         app.close_workspace_tab(tab);
-        assert_eq!(app.closing_workspace_tab, Some(tab));
+        assert_eq!(
+            app.closing_workspace_tab.map(|pending| pending.tab),
+            Some(tab)
+        );
         tokio::time::timeout(Duration::from_secs(8), async {
             while app.workspace.sessions.contains_key(&tab) {
                 app.sync_workspace();
@@ -3798,6 +3922,7 @@ mod tests {
         });
         let shared = Arc::new(Mutex::new(DesktopDaemonView::default()));
         let connection = DesktopDaemonConnection {
+            id: super::next_connection_id(),
             input: DesktopInputSender::new(Arc::clone(&shared), tokio::sync::mpsc::channel(1).0),
             shared,
             shutdown: tokio::sync::watch::channel(false).0,
@@ -3841,9 +3966,11 @@ mod tests {
 
     #[test]
     fn fixed_length_hex_configuration_is_strict() {
-        assert_eq!(decode_hex::<2>("00fF"), Some([0, 255]));
-        assert_eq!(decode_hex::<2>("00f"), None);
-        assert_eq!(decode_hex::<2>("00xz"), None);
+        assert_eq!(decode_fixed_hex::<2>("00fF"), Some([0, 255]));
+        assert_eq!(decode_fixed_hex::<2>("00f"), None);
+        assert_eq!(decode_fixed_hex::<2>("00xz"), None);
+        assert_eq!(decode_fixed_hex::<2>("aé0"), None);
+        assert_eq!(decode_fixed_hex::<2>("+100"), None);
     }
 
     #[test]
@@ -4838,6 +4965,7 @@ mod tests {
             tab_id: tab,
             profile_id: None,
             title: "saved".into(),
+            local_program: None,
         });
         connection.save(&changed);
         tokio::time::timeout(Duration::from_secs(3), async {
@@ -5010,6 +5138,7 @@ mod tests {
                             session: Some(SessionSummary {
                                 can_duplicate_ssh_channel: false,
                                 ssh_target: None,
+                                local_target: None,
                                 reconnecting: false,
                                 session_id: session_id.as_uuid().as_bytes().to_vec(),
                                 title: "Local shell".to_owned(),
@@ -5032,7 +5161,7 @@ mod tests {
         let discovered = discover_or_create_session(&mut client, &mut request_id, None, true)
             .await
             .unwrap_or_else(|error| panic!("session discovery must succeed: {error}"));
-        assert_eq!(discovered, (session_id, "Local shell".to_owned()));
+        assert_eq!(discovered, (session_id, "Local shell".to_owned(), None));
         assert_eq!(request_id, 4);
         server_task
             .await
@@ -5466,6 +5595,7 @@ mod tests {
                             session: Some(SessionSummary {
                                 can_duplicate_ssh_channel: false,
                                 ssh_target: None,
+                                local_target: None,
                                 reconnecting: false,
                                 session_id: session_id.as_uuid().as_bytes().to_vec(),
                                 title: "saved SSH".into(),
@@ -5490,7 +5620,7 @@ mod tests {
         );
         assert_eq!(
             created.unwrap_or_else(|error| panic!("{error}")),
-            (session_id, "saved SSH".into())
+            (session_id, "saved SSH".into(), None)
         );
         assert_eq!(request_id, 3);
     }

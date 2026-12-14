@@ -44,6 +44,15 @@ pub enum InputEncodeError {
     UnsupportedInputAction,
     #[error("key code is not supported by this encoder version")]
     UnsupportedKeyCode,
+    #[error("bracketed paste contains a terminal escape character")]
+    UnsafeBracketedPaste,
+}
+
+fn validate_bracketed_text(text: &str) -> Result<(), InputEncodeError> {
+    if text.contains(['\x1b', '\u{009b}']) {
+        return Err(InputEncodeError::UnsafeBracketedPaste);
+    }
+    Ok(())
 }
 
 impl InputEncoder {
@@ -52,6 +61,7 @@ impl InputEncoder {
             InputAction::Text(text) => Ok(text.as_bytes().to_vec()),
             InputAction::Paste { text, bracketed } => {
                 if *bracketed && modes.bracketed_paste {
+                    validate_bracketed_text(text)?;
                     let mut bytes = Vec::with_capacity(text.len() + 12);
                     bytes.extend_from_slice(b"\x1b[200~");
                     bytes.extend_from_slice(text.as_bytes());
@@ -64,6 +74,7 @@ impl InputEncoder {
             InputAction::Compose { text, append_enter } => {
                 let mut bytes = Vec::with_capacity(text.len().saturating_add(13));
                 if modes.bracketed_paste {
+                    validate_bracketed_text(text)?;
                     bytes.extend_from_slice(b"\x1b[200~");
                 }
                 bytes.extend_from_slice(text.as_bytes());
@@ -374,6 +385,7 @@ fn encode_kitty_key(
     }
 
     let report_all = modes.kitty_enabled(TerminalModes::KITTY_REPORT_ALL_KEYS);
+    let encode_control_key = report_all || event.modifiers != Modifiers::default();
     let modified_text_key = event.modifiers.ctrl
         || event.modifiers.alt
         || event.modifiers.super_key
@@ -412,13 +424,13 @@ fn encode_kitty_key(
         KeyCode::Escape => Ok(Some(
             format!("\x1b[27;{}u", kitty_modifier_parameter(event, modes)).into_bytes(),
         )),
-        KeyCode::Enter if report_all => Ok(Some(
+        KeyCode::Enter if encode_control_key => Ok(Some(
             format!("\x1b[13;{}u", kitty_modifier_parameter(event, modes)).into_bytes(),
         )),
-        KeyCode::Tab if report_all => Ok(Some(
+        KeyCode::Tab if encode_control_key => Ok(Some(
             format!("\x1b[9;{}u", kitty_modifier_parameter(event, modes)).into_bytes(),
         )),
-        KeyCode::Backspace if report_all => Ok(Some(
+        KeyCode::Backspace if encode_control_key => Ok(Some(
             format!("\x1b[127;{}u", kitty_modifier_parameter(event, modes)).into_bytes(),
         )),
         KeyCode::ArrowUp => Ok(Some(encode_kitty_functional('A', event, modes))),
@@ -735,6 +747,31 @@ mod tests {
     }
 
     #[test]
+    fn bracketed_paste_and_compose_reject_terminal_escape_controls() {
+        let modes = TerminalModes {
+            bracketed_paste: true,
+            ..TerminalModes::default()
+        };
+        for control in ['\x1b', '\u{009b}'] {
+            let text = control.to_string();
+            let paste = InputAction::Paste {
+                text: text.clone(),
+                bracketed: true,
+            };
+            let compose = InputAction::Compose {
+                text,
+                append_enter: false,
+            };
+            for input in [paste, compose] {
+                assert_eq!(
+                    InputEncoder::encode(&input, modes),
+                    Err(super::InputEncodeError::UnsafeBracketedPaste)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn kitty_protocol_disambiguates_modified_text_and_escape() {
         let modes = TerminalModes {
             kitty_keyboard_flags: TerminalModes::KITTY_DISAMBIGUATE,
@@ -762,6 +799,74 @@ mod tests {
             InputEncoder::encode(&key(KeyCode::Enter, Modifiers::default()), modes).unwrap(),
             b"\r"
         );
+    }
+
+    #[test]
+    fn kitty_disambiguates_modified_control_keys_and_preserves_plain_keys() {
+        let modes = TerminalModes {
+            kitty_keyboard_flags: TerminalModes::KITTY_DISAMBIGUATE,
+            ..Default::default()
+        };
+        let report_all = TerminalModes {
+            kitty_keyboard_flags: TerminalModes::KITTY_REPORT_ALL_KEYS,
+            ..modes
+        };
+        for (code, number, legacy) in [
+            (KeyCode::Enter, 13, b'\r'),
+            (KeyCode::Tab, 9, b'\t'),
+            (KeyCode::Backspace, 127, 0x7f),
+        ] {
+            let plain = key(code.clone(), Modifiers::default());
+            assert_eq!(InputEncoder::encode(&plain, modes).unwrap(), [legacy]);
+            assert_eq!(
+                InputEncoder::encode(&plain, report_all).unwrap(),
+                format!("\x1b[{number};1u").into_bytes()
+            );
+            for (modifiers, parameter) in [
+                (
+                    Modifiers {
+                        shift: true,
+                        ..Default::default()
+                    },
+                    2,
+                ),
+                (
+                    Modifiers {
+                        alt: true,
+                        ..Default::default()
+                    },
+                    3,
+                ),
+                (
+                    Modifiers {
+                        ctrl: true,
+                        ..Default::default()
+                    },
+                    5,
+                ),
+                (
+                    Modifiers {
+                        ctrl: true,
+                        shift: true,
+                        ..Default::default()
+                    },
+                    6,
+                ),
+                (
+                    Modifiers {
+                        super_key: true,
+                        ..Default::default()
+                    },
+                    9,
+                ),
+            ] {
+                let action = key(code.clone(), modifiers);
+                assert_eq!(
+                    InputEncoder::encode(&action, modes).unwrap(),
+                    format!("\x1b[{number};{parameter}u").into_bytes()
+                );
+            }
+        }
     }
 
     #[test]

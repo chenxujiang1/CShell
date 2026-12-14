@@ -36,7 +36,7 @@ impl DesktopApp {
             && !self.workspace_recovery_panel.open
             && !self.ssh_provider_panel.open
             && !self.view_model.help_open()
-            && !self.view_model.confirm_terminate
+            && !self.view_model.confirm_open()
     }
     pub(super) fn return_focus_from_tab_navigation(&mut self) {
         if std::mem::take(&mut self.view_model.tab_navigator.return_focus_requested) {

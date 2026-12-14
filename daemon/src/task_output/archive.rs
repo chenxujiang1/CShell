@@ -13,7 +13,7 @@ pub(crate) struct ArchiveCapture {
     pub artifact: OutputArchiveArtifact,
     file: File,
     _lease: File,
-    _directory: tempfile::TempDir,
+    _directory: cshell_ipc::PrivateTempDir,
 }
 impl fmt::Debug for ArchiveCapture {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -177,10 +177,8 @@ impl TaskOutputStore {
             .map_err(|_| OutputAnalysisError::Invalid)?;
         let parent = RuntimePaths::prepare(self.root.join("archives"))
             .map_err(|_| OutputAnalysisError::Storage)?;
-        let directory = tempfile::Builder::new()
-            .prefix("capture-")
-            .tempdir_in(parent.root())
-            .map_err(storage)?;
+        let directory =
+            cshell_ipc::PrivateTempDir::new_in(parent.root(), "capture-").map_err(storage)?;
         RuntimePaths::prepare(directory.path().to_owned())
             .map_err(|_| OutputAnalysisError::Storage)?;
         let lease = super::spool::lease(directory.path(), manifest.scope.run_id)

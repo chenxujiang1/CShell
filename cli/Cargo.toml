@@ -24,7 +24,6 @@ zeroize.workspace = true
 tokio = { workspace = true, features = ["process"] }
 cshelld = { path = "../daemon" }
 cshell-storage = { path = "../crates/cshell-storage" }
-tempfile.workspace = true
 
 [lints]
 workspace = true

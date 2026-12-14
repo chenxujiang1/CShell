@@ -97,6 +97,25 @@ fn block_name(reason: MixedRetryBlock) -> &'static str {
         MixedRetryBlock::Succeeded => "已成功",
         MixedRetryBlock::CommandNotIdempotent => "已派发命令未声明幂等",
         MixedRetryBlock::UncertainFile => "文件回执不明，请原运行修复",
+        MixedRetryBlock::PendingCleanup => "请先在原运行完成文件清理",
         MixedRetryBlock::ActiveFile => "文件意图仍在处理",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::block_name;
+    use cshell_application::MixedRetryBlock;
+
+    #[test]
+    fn pending_cleanup_and_uncertain_file_show_distinct_operator_messages() {
+        assert_eq!(
+            block_name(MixedRetryBlock::PendingCleanup),
+            "请先在原运行完成文件清理"
+        );
+        assert_eq!(
+            block_name(MixedRetryBlock::UncertainFile),
+            "文件回执不明，请原运行修复"
+        );
     }
 }

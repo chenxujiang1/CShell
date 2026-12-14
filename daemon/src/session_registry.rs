@@ -46,6 +46,8 @@ pub enum SessionRegistryError {
 struct ManagedLocalSession {
     title: String,
     profile_id: Option<ProfileId>,
+    local_program: String,
+    local_wsl_distro: Option<String>,
     launch_detail: Option<String>,
     close_policy: cshell_domain::LocalClosePolicy,
     session: LocalTerminalSession,
@@ -57,6 +59,8 @@ pub struct LocalSessionInfo {
     pub session_id: SessionId,
     pub title: String,
     pub profile_id: Option<ProfileId>,
+    pub local_program: String,
+    pub local_wsl_distro: Option<String>,
     pub launch_detail: Option<String>,
     pub running: bool,
     pub generation: u64,
@@ -244,9 +248,12 @@ impl LocalSessionRegistry {
             session_id,
             handle: session.handle(),
         };
+        let (local_program, local_wsl_distro) = capture_local_launch_metadata(profile);
         let managed = Arc::new(Mutex::new(ManagedLocalSession {
             title: profile.name.clone(),
             profile_id,
+            local_program,
+            local_wsl_distro,
             launch_detail,
             close_policy,
             session,
@@ -259,14 +266,23 @@ impl LocalSessionRegistry {
         Ok(attachment)
     }
 
+    pub fn spawn_local_info(
+        &self,
+        profile: &LocalProfile,
+        rows: u32,
+        cols: u32,
+    ) -> Result<LocalSessionInfo, SessionRegistryError> {
+        let size = validated_terminal_size(rows, cols)?;
+        let attachment = self.spawn_local(profile, size)?;
+        self.session_info(attachment.session_id())
+    }
+
     pub fn spawn_platform_default(
         &self,
         rows: u32,
         cols: u32,
     ) -> Result<LocalSessionInfo, SessionRegistryError> {
-        let size = validated_terminal_size(rows, cols)?;
-        let attachment = self.spawn_local(&LocalProfile::platform_default(), size)?;
-        self.session_info(attachment.session_id())
+        self.spawn_local_info(&LocalProfile::platform_default(), rows, cols)
     }
 
     pub fn attach(
@@ -315,12 +331,15 @@ impl LocalSessionRegistry {
     ) -> Result<JournalStyledLogPage, SessionRegistryError> {
         request.validate()?;
         let session_id = Self::parse_session_id(&request.session_id)?;
-        let index = self
-            .lookup(session_id)?
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .session
-            .line_index();
+        let index = self.journal_index(session_id)?;
+        Self::fulfill_log_page_request_for_index(&index, request)
+    }
+
+    pub fn fulfill_log_page_request_for_index(
+        index: &cshell_output_store::JournalLineIndex,
+        request: &LogPageRequest,
+    ) -> Result<JournalStyledLogPage, SessionRegistryError> {
+        request.validate()?;
         index
             .read_styled_page(
                 request.anchor_line_id,
@@ -348,12 +367,15 @@ impl LocalSessionRegistry {
     ) -> Result<HistorySearchResult, SessionRegistryError> {
         request.validate()?;
         let session_id = Self::parse_session_id(&request.session_id)?;
-        let index = self
-            .lookup(session_id)?
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .session
-            .line_index();
+        let index = self.journal_index(session_id)?;
+        Self::fulfill_history_search_request_for_index(&index, request)
+    }
+
+    pub fn fulfill_history_search_request_for_index(
+        index: &cshell_output_store::JournalLineIndex,
+        request: &IpcHistorySearchRequest,
+    ) -> Result<HistorySearchResult, SessionRegistryError> {
+        request.validate()?;
         let direction = match IpcHistorySearchDirection::try_from(request.direction)
             .map_err(|_| HistorySearchCodecError::UnknownDirection)?
         {
@@ -414,11 +436,21 @@ impl LocalSessionRegistry {
             let mut managed = managed
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if managed.exit.is_none()
-                && let Some(exit) = managed.session.try_wait()?
-            {
-                managed.exit = Some(exit.clone());
-                exits.push((session_id, exit));
+            if managed.exit.is_none() {
+                match managed.session.try_wait() {
+                    Ok(Some(exit)) => {
+                        managed.exit = Some(exit.clone());
+                        exits.push((session_id, exit));
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::warn!(
+                            %session_id,
+                            ?error,
+                            "local session exit poll failed; isolating session error from daemon monitor"
+                        );
+                    }
+                }
             }
         }
         Ok(exits)
@@ -565,6 +597,8 @@ impl LocalSessionRegistry {
             session_id,
             title: managed.title.clone(),
             profile_id: managed.profile_id,
+            local_program: managed.local_program.clone(),
+            local_wsl_distro: managed.local_wsl_distro.clone(),
             launch_detail: managed.launch_detail.clone(),
             running: managed.exit.is_none(),
             generation: managed
@@ -574,6 +608,14 @@ impl LocalSessionRegistry {
                 .map_or(0, |snapshot| snapshot.generation),
         }
     }
+}
+
+fn capture_local_launch_metadata(profile: &LocalProfile) -> (String, Option<String>) {
+    let program = profile.program.to_string_lossy().into_owned();
+    let wsl_distro = cshell_domain::is_wsl_program(&program, cfg!(windows))
+        .then(|| cshell_domain::extract_wsl_distro_from_args(&profile.args))
+        .flatten();
+    (program, wsl_distro)
 }
 
 fn validated_terminal_size(rows: u32, cols: u32) -> Result<TerminalSize, SessionRegistryError> {
@@ -771,5 +813,44 @@ mod tests {
             registry.fulfill_snapshot_request(&request),
             Err(SessionRegistryError::InvalidSessionIdLength(15))
         ));
+    }
+
+    #[test]
+    fn capture_local_launch_metadata_extracts_wsl_distro_only_for_wsl_programs() {
+        let wsl_profile = cshell_local::LocalProfile {
+            name: "Dev WSL".into(),
+            program: std::path::PathBuf::from(r"C:\Windows\System32\wsl.exe"),
+            args: vec![
+                "-u".into(),
+                "dev".into(),
+                "-d".into(),
+                "Ubuntu-24.04".into(),
+                "--".into(),
+                "sh".into(),
+                "-d".into(),
+                "Debian".into(),
+            ],
+            cwd_policy: cshell_local::WorkingDirectoryPolicy::Home,
+            env_overrides: std::collections::BTreeMap::new(),
+        };
+        assert_eq!(
+            super::capture_local_launch_metadata(&wsl_profile),
+            (
+                r"C:\Windows\System32\wsl.exe".to_owned(),
+                Some("Ubuntu-24.04".to_owned()),
+            )
+        );
+
+        let non_wsl_profile = cshell_local::LocalProfile {
+            name: "Custom Tool".into(),
+            program: std::path::PathBuf::from("/usr/bin/env"),
+            args: vec!["-d".into(), "NotADistro".into()],
+            cwd_policy: cshell_local::WorkingDirectoryPolicy::Home,
+            env_overrides: std::collections::BTreeMap::new(),
+        };
+        assert_eq!(
+            super::capture_local_launch_metadata(&non_wsl_profile),
+            ("/usr/bin/env".to_owned(), None)
+        );
     }
 }

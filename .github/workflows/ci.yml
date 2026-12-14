@@ -2,6 +2,7 @@ name: ci
 
 on:
   push:
+    branches-ignore: ['ci/macos-1.1-validation']
   pull_request:
   workflow_dispatch:
 
@@ -163,7 +164,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.95.0
       - uses: Swatinem/rust-cache@v2
-      - run: bash .github/scripts/run-with-diagnostics.sh cargo check --workspace --all-features --locked
+      - run: bash .github/scripts/run-with-diagnostics.sh cargo check --workspace --all-targets --all-features --locked
 
   openssh-interop:
     runs-on: ubuntu-latest

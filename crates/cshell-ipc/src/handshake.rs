@@ -149,7 +149,7 @@ pub async fn server_handshake<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let envelope = read_envelope(stream).await?;
+    let envelope = crate::codec::read_envelope_with_limit(stream, 4 * 1024).await?;
     let Some(envelope::Payload::Handshake(handshake)) = envelope.payload else {
         return Err(HandshakeProtocolError::ExpectedHandshake);
     };

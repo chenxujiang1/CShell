@@ -40,15 +40,19 @@ impl AlacrittyTerminalEngine {
             consumed = offset + 1;
         }
         self.parser.advance(&mut self.terminal, &bytes[consumed..]);
+        let resets = self.terminal.reset_count();
+        if resets != self.terminal_resets {
+            self.terminal_resets = resets;
+            self.shell.invalidate_positions();
+        }
     }
     fn shell_position(&self) -> (u64, u16) {
-        let content = self.terminal.renderable_content();
+        let grid = self.terminal.primary_grid();
+        let cursor = grid.cursor.point;
+        let wide_spacer = grid[cursor].flags.contains(Flags::WIDE_CHAR_SPACER);
         (
-            self.terminal.grid().history_offset()
-                + self.terminal.grid().history_size() as u64
-                + content.cursor.point.line.0.max(0) as u64
-                + 1,
-            content.cursor.point.column.0 as u16,
+            grid.history_offset() + grid.history_size() as u64 + cursor.line.0.max(0) as u64 + 1,
+            cursor.column.0.saturating_sub(usize::from(wide_spacer)) as u16,
         )
     }
     pub(super) fn observe_shell(&mut self, event: &[u8]) {
@@ -160,7 +164,7 @@ impl AlacrittyTerminalEngine {
     }
     fn shell_text(&self, start: (u64, u16), end: (u64, u16), limit: usize) -> (String, bool) {
         use alacritty_terminal::index::{Column, Line, Point};
-        let grid = self.terminal.grid();
+        let grid = self.terminal.primary_grid();
         let first = grid.history_offset() + 1;
         let last = first + grid.history_size() as u64 + u64::from(self.size.rows) - 1;
         let mut truncated = start.0 < first || end.0 > last || end.0 < start.0;
@@ -223,7 +227,7 @@ impl AlacrittyTerminalEngine {
         (text, truncated)
     }
     pub fn shell_history(&self, session: SessionId, output_id: u64) -> ShellHistory {
-        let first = self.terminal.grid().history_offset() + 1;
+        let first = self.terminal.primary_grid().history_offset() + 1;
         let commands = self.shell.commands.to_vec();
         let mut result = ShellHistory {
             session,
@@ -309,6 +313,106 @@ mod tests {
         let mut t = AlacrittyTerminalEngine::new(TerminalSize::cells(24, 80));
         t.feed(b"$ true\r\n\x1b[?1049h\x1b]133;A\x07\x1b]133;B\x07x\x1b]133;C\x07\x1b[?1049l");
         assert!(t.shell_history(SessionId::new(), 0).commands.is_empty());
+    }
+    #[test]
+    fn alternate_screen_queries_use_primary_history_and_cursor() {
+        let mut t = AlacrittyTerminalEngine::new(TerminalSize::cells(6, 40));
+        t.set_history_budget(0);
+        t.feed("old\r\n".repeat(8).as_bytes());
+        t.feed(
+            b"\x1b]133;A\x07$ \x1b]133;B\x07echo done\r\n\x1b]133;C\x07done\r\n\x1b]133;D;0\x07",
+        );
+        t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07running\r\n\x1b]133;C\x07partial");
+
+        let session = SessionId::new();
+        let completed = t.shell_history(session, 1);
+        let running = t.shell_history(session, 2);
+        assert!(completed.first_line > 1);
+        assert_eq!(completed.output.as_deref(), Some("done\n"));
+        assert_eq!(running.output.as_deref(), Some("partial"));
+        assert!(!completed.truncated && !running.truncated);
+
+        t.feed(b"\x1b[?1049h\x1b[HALTERNATE\r\n\x1b]133;D;1\x07");
+        assert!(t.terminal.mode().contains(TermMode::ALT_SCREEN));
+        assert_eq!(t.snapshot().screen_start_line, 0);
+        assert_eq!(t.shell_history(session, 1), completed);
+        assert_eq!(t.shell_history(session, 2), running);
+        let jump_line = completed.commands[0].line;
+        let slice = t.history_slice(Some(jump_line), 0, 2);
+        assert_eq!(slice.first_line, completed.first_line);
+        assert_eq!(slice.anchor, jump_line);
+        let jumped_text: Vec<String> = slice
+            .into_rows()
+            .map(|(_, cells)| {
+                cells
+                    .into_iter()
+                    .flat_map(|cell| cell.characters().collect::<Vec<_>>())
+                    .collect::<String>()
+                    .trim_end_matches(' ')
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(jumped_text[0], "$ echo done");
+        assert_eq!(jumped_text[1], "done");
+
+        t.feed(b"\x1b[?1049l");
+        assert!(t.snapshot().screen_start_line > 0);
+        assert_eq!(t.shell_history(session, 1), completed);
+        assert_eq!(t.shell_history(session, 2), running);
+    }
+    #[test]
+    fn growing_height_under_bounded_history_preserves_command_line_ids() {
+        let mut t = AlacrittyTerminalEngine::new(TerminalSize::cells(6, 40));
+        t.set_history_budget(0);
+        t.feed("old\r\n".repeat(8).as_bytes());
+        t.feed(
+            b"\x1b]133;A\x07$ \x1b]133;B\x07echo done\r\n\x1b]133;C\x07done\r\n\x1b]133;D;0\x07",
+        );
+        t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07running\r\n\x1b]133;C\x07partial");
+
+        let session = SessionId::new();
+        let completed = t.shell_history(session, 1);
+        let running = t.shell_history(session, 2);
+        let first_before = t.history_slice(Some(1), 0, 1).first_line;
+
+        // Growing rows while keeping cols unchanged must not advance history_offset
+        // even when lines_added exceeds max_scroll_limit (0 here).
+        t.resize(TerminalSize::cells(10, 40));
+
+        assert_eq!(t.history_slice(Some(1), 0, 1).first_line, first_before);
+        assert_eq!(t.shell_history(session, 1), completed);
+        assert_eq!(t.shell_history(session, 2), running);
+    }
+    #[test]
+    fn hard_reset_invalidates_stale_command_positions_and_recovers_after_reset() {
+        let mut t = AlacrittyTerminalEngine::new(TerminalSize::cells(6, 40));
+        let session = SessionId::new();
+        t.feed(
+            b"\x1b]7;file://host/srv/app\x07\x1b]133;A\x07$ \x1b]133;B\x07echo old\r\n\x1b]133;C\x07old\r\n\x1b]133;D;0\x07",
+        );
+        let before = t.shell_history(session, 1);
+        assert_eq!(before.output.as_deref(), Some("old\n"));
+
+        // Split RIS (`ESC c`) across feeds and write new screen content at row 0.
+        t.feed(b"\x1b");
+        t.feed(b"creplacement\r\n");
+        let cleared = t.shell_history(session, 0);
+        assert!(cleared.commands.is_empty());
+        assert!(cleared.supported);
+        assert_eq!(cleared.cwd.as_deref(), Some("/srv/app"));
+
+        // RIS followed immediately by a fresh command in the same feed must drop
+        // pre-reset commands before recording the post-reset command.
+        t.feed(
+            b"\x1b]133;A\x07$ \x1b]133;B\x07before\r\n\x1b]133;C\x07stale\r\n\x1b]133;D;0\x07\x1bc\x1b]133;A\x07$ \x1b]133;B\x07echo fresh\r\n\x1b]133;C\x07fresh\r\n\x1b]133;D;0\x07",
+        );
+        let after = t.shell_history(session, 0);
+        assert_eq!(after.commands.len(), 1);
+        assert_eq!(after.commands[0].command, "echo fresh");
+        assert!(after.commands[0].id > before.commands[0].id);
+        let output = t.shell_history(session, after.commands[0].id);
+        assert_eq!(output.output.as_deref(), Some("fresh\n"));
+        assert!(!output.truncated);
     }
     #[test]
     fn bounded_history_and_resize_never_expose_stale_command_positions() {

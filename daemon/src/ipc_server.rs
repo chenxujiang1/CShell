@@ -48,6 +48,8 @@ pub enum IpcServerError {
 enum ConnectionError {
     #[error(transparent)]
     Handshake(#[from] HandshakeProtocolError),
+    #[error("IPC authentication timed out")]
+    HandshakeTimeout,
     #[error("client did not negotiate a supported session service")]
     SessionServiceRequired,
     #[error(transparent)]
@@ -108,6 +110,7 @@ impl SessionIpcServer {
         mut shutdown: watch::Receiver<bool>,
     ) -> Result<IpcServerStats, IpcServerError> {
         let mut connections = JoinSet::new();
+        let handshakes = Arc::new(tokio::sync::Semaphore::new(32));
         let watchdog = self
             .desktop_lifetime
             .clone()
@@ -122,8 +125,19 @@ impl SessionIpcServer {
             }
             tokio::select! {
                 accepted = &mut pending_accept => {
-                    let stream = accepted.map_err(IpcServerError::Accept)?;
                     pending_accept.set(self.listener.accept());
+                    let stream = match accepted {
+                        Ok(stream) => stream,
+                        Err(error) => {
+                            self.stats.rejected.fetch_add(1, Ordering::Relaxed);
+                            tracing::warn!(
+                                ?error,
+                                "local IPC accept failed; continuing server loop"
+                            );
+                            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                            continue;
+                        }
+                    };
                     self.stats.accepted.fetch_add(1, Ordering::Relaxed);
                     if connections.len() >= self.max_connections {
                         self.stats.rejected.fetch_add(1, Ordering::Relaxed);
@@ -134,12 +148,16 @@ impl SessionIpcServer {
                         drop(stream);
                         continue;
                     }
+                    let Ok(handshake_permit) = handshakes.clone().try_acquire_owned() else {
+                        self.stats.rejected.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    };
                     let policy = self.handshake_policy.clone();
                     let service = self.service.clone();
                     let stats = Arc::clone(&self.stats);
                     let lifetime = self.desktop_lifetime.clone();
                     connections.spawn(async move {
-                        let result = serve_authenticated_connection(stream, &policy, &service, lifetime).await;
+                        let result = serve_authenticated_connection(stream, &policy, &service, lifetime, handshake_permit).await;
                         match result {
                             Ok(()) => {
                                 stats.completed.fetch_add(1, Ordering::Relaxed);
@@ -177,11 +195,18 @@ async fn serve_authenticated_connection<S>(
     policy: &HandshakePolicy,
     service: &SessionIpcService,
     lifetime: Option<Arc<crate::desktop_lifetime::DesktopLifetime>>,
+    handshake_permit: tokio::sync::OwnedSemaphorePermit,
 ) -> Result<(), ConnectionError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let negotiated = server_handshake(&mut stream, policy).await?;
+    let negotiated = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        server_handshake(&mut stream, policy),
+    )
+    .await
+    .map_err(|_| ConnectionError::HandshakeTimeout)??;
+    drop(handshake_permit);
     if negotiated.feature_bits == features::DESKTOP_LIFETIME {
         use tokio::io::AsyncReadExt;
         let _lease = lifetime
@@ -194,67 +219,7 @@ where
         let _ = stream.read(&mut byte).await;
         return Ok(());
     }
-    if negotiated.feature_bits
-        & (features::ZMODEM
-            | features::FULL_FRAME_RECOVERY
-            | features::LOG_PAGING
-            | features::TERMINAL_CONTROL
-            | features::HISTORY_SEARCH
-            | features::PROFILE_CONTROL
-            | features::SSH_PROFILE_TARGET
-            | features::SSH_PROFILE_SESSION
-            | features::SSH_PROFILE_AUTH
-            | features::SSH_HOST_KEY_IMPORT
-            | features::SSH_PROFILE_ROUTE
-            | features::LOCAL_PROFILE
-            | features::LOCAL_LAUNCH_OPTIONS
-            | features::WORKSPACE_CONTROL
-            | features::SFTP_CONTROL
-            | features::SSH_SESSION_STATUS
-            | features::VAULT_CONTROL
-            | features::CLIPBOARD_CONTROL
-            | features::HOST_CLIPBOARD_POLICY
-            | features::TASK_CONTROL
-            | features::TASK_PLAN_CONTROL
-            | features::TASK_RESULTS
-            | features::TASK_UPLOADS
-            | features::TASK_DOWNLOADS
-            | features::MIXED_TASK_CONTROL
-            | features::MIXED_FILE_REPAIR
-            | features::MIXED_RESULTS
-            | features::TASK_OUTPUT_ANALYSIS
-            | features::TASK_OUTPUT_SEARCH
-            | features::TASK_OUTPUT_MERGE
-            | features::TASK_OUTPUT_ARCHIVE
-            | features::MIXED_TASK_RETRY
-            | features::MIXED_ROLLOUT
-            | features::VAULT_SESSION_STATE
-            | features::HOST_GROUP_CONTROL
-            | features::QUICK_COMMAND_CONTROL
-            | features::QUICK_TASK_TEMPLATES
-            | features::OUTPUT_WORKSPACE
-            | features::FILE_PUBLICATION
-            | features::SFTP_BROWSER_QUEUE
-            | features::SFTP_DIRECTORY_CURSOR
-            | features::SFTP_VERIFIED_QUEUE
-            | features::SFTP_LIVE_CONTROL
-            | features::SFTP_WORKSPACE
-            | features::TUNNEL_CONTROL
-            | features::DEDICATED_TUNNELS
-            | features::HOST_CA_CONTROL
-            | features::SSH_PROVIDER_CONTROL
-            | features::TERMINAL_TOOLS
-            | features::PROFILE_BATCH
-            | features::TERMINAL_POLICIES
-            | features::TERMINAL_CONTEXT_LAUNCH
-            | features::PROFILE_CONNECTION_IMPORT
-            | features::PROFILE_TRANSFER
-            | features::THEME_TRANSFER
-            | features::CREDENTIAL_PACKAGE
-            | features::OPENSSH_EXPORT
-            | features::AUTOMATIC_CLIPBOARD)
-        == 0
-    {
+    if negotiated.feature_bits & features::SESSION_SERVICE_FEATURES == 0 {
         return Err(ConnectionError::SessionServiceRequired);
     }
     service
@@ -278,6 +243,50 @@ mod tests {
     use std::collections::BTreeMap;
     use std::path::PathBuf;
     use std::sync::Arc;
+
+    #[tokio::test]
+    async fn script_control_alone_routes_to_the_session_service() {
+        let directory = tempfile::tempdir().unwrap();
+        let service = SessionIpcService::new(Arc::new(
+            LocalSessionRegistry::new(directory.path(), 32).unwrap(),
+        ));
+        let (mut client, server) = tokio::io::duplex(4096);
+        let token = [0x83; 32];
+        let policy = HandshakePolicy::new(token, features::SESSION_SERVICE_FEATURES);
+        let permit = Arc::new(tokio::sync::Semaphore::new(1))
+            .try_acquire_owned()
+            .unwrap();
+        let server = tokio::spawn(async move {
+            super::serve_authenticated_connection(server, &policy, &service, None, permit).await
+        });
+        let mut handshake = Handshake::new(vec![4; 16], token.to_vec());
+        handshake.feature_bits = features::SCRIPT_CONTROL;
+        let negotiated = client_handshake(&mut client, 1, handshake).await.unwrap();
+        assert_eq!(negotiated.feature_bits, features::SCRIPT_CONTROL);
+        write_envelope(
+            &mut client,
+            &Envelope {
+                request_id: 2,
+                payload: Some(envelope::Payload::SessionListRequest(SessionListRequest {})),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            read_envelope(&mut client),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(matches!(
+            response.payload,
+            Some(envelope::Payload::SessionListResponse(_))
+        ));
+        drop(client);
+        assert!(server.await.unwrap().is_ok());
+    }
 
     #[cfg(windows)]
     #[tokio::test]

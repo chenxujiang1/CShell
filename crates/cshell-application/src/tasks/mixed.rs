@@ -298,7 +298,10 @@ impl MixedTaskSnapshot {
         let id = self.data.children[index][step];
         let targets = self
             .targets()
-            .subset(&BTreeSet::from([host]))
+            .subset_with_id(
+                &BTreeSet::from([host]),
+                HostTargetSnapshotId::from_bytes(*id.as_uuid().as_bytes()),
+            )
             .map_err(|_| TaskError::Invalid)?;
         match action {
             MixedTaskAction::Command { definition } => {
@@ -499,13 +502,13 @@ pub enum MixedTargetAction {
     EnterStep,
     CompleteStep(Option<MixedStopReason>),
     Stop(MixedStopReason),
-    Recover,
+    Recover(Option<MixedStopReason>),
     Rollout(MixedRolloutAction),
     BeginFileRepair {
         step: usize,
         operation: MixedFileOperation,
     },
-    FinishFileRepair,
+    FinishFileRepair(Option<MixedStopReason>),
     Command(TaskRunPatch),
     Upload {
         before: UploadTarget,
@@ -701,17 +704,22 @@ impl MixedTargetRun {
                 next.steps[step].state = MixedTaskState::Running;
                 next.reason = None;
             }
-            MixedTargetAction::FinishFileRepair => {
+            MixedTargetAction::FinishFileRepair(terminal_stop) => {
                 if self.state != MixedTaskState::Running
                     || self.steps[self.next_step].state != MixedTaskState::Running
                     || self.steps[self.next_step].receipt.file_revision().is_none()
+                    || terminal_stop.is_some_and(|reason| !is_terminal_rollout_stop(reason))
                 {
                     return Err(TaskError::Transition);
                 }
                 recover_child(&mut next, snapshot, now)?;
                 finish_step(&mut next)?;
                 if next.state == MixedTaskState::Running {
-                    next.state = MixedTaskState::Pending;
+                    if let Some(reason) = terminal_stop {
+                        close_remaining_steps(&mut next, reason);
+                    } else {
+                        next.state = MixedTaskState::Pending;
+                    }
                 }
             }
             MixedTargetAction::Start => {
@@ -775,20 +783,31 @@ impl MixedTargetRun {
                 }
                 next.reason = Some(reason);
             }
-            MixedTargetAction::Recover => {
-                if self.state != MixedTaskState::Running {
+            MixedTargetAction::Recover(terminal_stop) => {
+                if self.state != MixedTaskState::Running
+                    || terminal_stop.is_some_and(|reason| !is_terminal_rollout_stop(reason))
+                {
                     return Err(TaskError::Transition);
                 }
+                let mut interrupted_child = false;
                 if self.steps[self.next_step].state == MixedTaskState::Running {
-                    recover_child(&mut next, snapshot, now)?;
+                    interrupted_child = recover_child(&mut next, snapshot, now)?;
                 }
                 if next.steps[next.next_step].state == MixedTaskState::Running {
                     finish_step(&mut next)?;
                 }
                 if next.state == MixedTaskState::Running {
-                    next.state = MixedTaskState::Pending;
+                    if let Some(reason) = terminal_stop {
+                        close_remaining_steps(&mut next, reason);
+                    } else {
+                        next.state = MixedTaskState::Pending;
+                        next.reason = Some(MixedStopReason::Restarted);
+                    }
+                } else if next.state != MixedTaskState::Succeeded
+                    && (interrupted_child || next.reason.is_none())
+                {
+                    next.reason = Some(MixedStopReason::Restarted);
                 }
-                next.reason = Some(MixedStopReason::Restarted);
             }
             action => {
                 if self.state != MixedTaskState::Running
@@ -842,6 +861,37 @@ impl MixedTargetRun {
             fingerprint: *snapshot.fingerprint(),
         })
     }
+
+    /// Returns the v1 IPC representation without internal cleanup-recovery fields.
+    #[must_use]
+    pub fn for_v1_ipc(&self) -> Self {
+        let mut public = self.clone();
+        for step in &mut public.steps {
+            match &mut step.receipt {
+                MixedReceipt::Upload { row } => *row = row.for_v1_ipc(),
+                MixedReceipt::Download { row } => *row = row.for_v1_ipc(),
+                MixedReceipt::Command { .. } => {}
+            }
+        }
+        public
+    }
+}
+fn is_terminal_rollout_stop(reason: MixedStopReason) -> bool {
+    matches!(
+        reason,
+        MixedStopReason::CanaryFailed
+            | MixedStopReason::FailureThreshold
+            | MixedStopReason::TotalTimeout
+            | MixedStopReason::UserCancelled
+    )
+}
+fn close_remaining_steps(row: &mut MixedTargetRun, reason: MixedStopReason) {
+    row.state = match reason {
+        MixedStopReason::QueueTimeout | MixedStopReason::TotalTimeout => MixedTaskState::TimedOut,
+        MixedStopReason::StorageFailure => MixedTaskState::Failed,
+        _ => MixedTaskState::Cancelled,
+    };
+    row.reason = Some(reason);
 }
 fn finish_step(row: &mut MixedTargetRun) -> Result<(), TaskError> {
     let outcome = row.steps[row.next_step].receipt.outcome();
@@ -876,12 +926,14 @@ fn recover_child(
     row: &mut MixedTargetRun,
     snapshot: &MixedTaskSnapshot,
     now: u64,
-) -> Result<(), TaskError> {
+) -> Result<bool, TaskError> {
     let child = snapshot.child(row.host_id, row.next_step)?;
+    let mut interrupted = false;
     match (&mut row.steps[row.next_step].receipt, child) {
         (MixedReceipt::Command { meta, target }, MixedChildSnapshot::Command(child)) => {
             let mut record = TaskRunRecord::restore(child, meta.clone(), vec![target.clone()])?;
             if !task_terminal(meta.state) {
+                interrupted = true;
                 let patch = record.prepare(TaskRunAction::Recover, now)?;
                 record.apply_committed(&patch, patch.after().revision)?;
                 if record
@@ -898,6 +950,7 @@ fn recover_child(
         }
         (MixedReceipt::Upload { row }, MixedChildSnapshot::Upload(child)) => {
             if row.phase.active() {
+                interrupted = true;
                 let mut next = row.clone();
                 next.phase = UploadPhase::Unknown;
                 next.reason = Some(UploadReason::Restarted);
@@ -909,6 +962,7 @@ fn recover_child(
         }
         (MixedReceipt::Download { row }, MixedChildSnapshot::Download(child)) => {
             if row.phase.active() {
+                interrupted = true;
                 let mut next = row.clone();
                 next.phase = DownloadPhase::Unknown;
                 next.reason = Some(DownloadReason::Restarted);
@@ -920,7 +974,7 @@ fn recover_child(
         }
         _ => return Err(TaskError::Invalid),
     }
-    Ok(())
+    Ok(interrupted)
 }
 pub fn encode_mixed_snapshot(snapshot: &MixedTaskSnapshot) -> Result<Vec<u8>, TaskError> {
     encode(snapshot, MAX_TASK_SNAPSHOT_BYTES)

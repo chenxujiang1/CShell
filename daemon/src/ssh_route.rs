@@ -279,6 +279,7 @@ async fn verifier(
     target: &SshConnectionRecord,
     path: &Path,
 ) -> Result<KnownHostsVerifier, SshLaunchFailure> {
+    let _trust = crate::host_ca_store::coordination().read_owned().await;
     crate::host_ca_store::verifier(path, &target.host, target.port)
         .await
         .map_err(|detail| SshLaunchFailure::new(SessionFailureCode::HostKeyDataInvalid, detail))
@@ -589,7 +590,6 @@ async fn connect_target(
     progress::peer(0, &plan.target.host, plan.target.port);
     progress::stage(Stage::Credentials);
     let provider = preflight(plan, Some(credential_template))?;
-    let _trust = crate::host_ca_store::coordination().read_owned().await;
     let pins = peer
         .map(|peer| {
             plan.captured_jump_keys(peer).ok_or_else(|| {
@@ -695,26 +695,58 @@ pub(crate) async fn scan_profile(
     plan: &SshConnectionPlan,
     path: &Path,
     vault: &Arc<crate::vault_control::VaultController>,
+    jump_reuse: Option<&crate::jump_reuse::Registry>,
 ) -> Result<ScannedHostKey, String> {
     if plan.target.options.authentication_on_jump {
         return Err("本模式由 A 上的 OpenSSH 校验 B 指纹。请在 A 核实并信任 B 后连接，不会自动修改 A 的 known_hosts。".into());
     }
     let mut cancellation = vault.cancellation();
-    vault
-        .ensure_owned()
-        .map_err(|_| "Credential storage is owned by another daemon".to_owned())?;
+    vault.ensure_owned().map_err(|error| {
+        crate::vault_control::VaultController::ownership_error_message(error).to_owned()
+    })?;
     let scan = async {
-        let provider = preflight(plan, None).map_err(|e| e.detail)?;
-        let _trust = crate::host_ca_store::coordination().read_owned().await;
-        let (stream, jump) = route_stream(plan, provider.as_ref(), path, vault, None, None)
-            .await
-            .map_err(|error| error.detail)?;
+        let mut admission = None;
+        let mut transport_plan = plan.clone();
+        if !plan.target.options.jump_reuse_policy.is_always_new() {
+            if let Some(registry) = jump_reuse {
+                let prepared = registry
+                    .prepare(plan, None, path)
+                    .await
+                    .map_err(|error| error.detail)?;
+                transport_plan = prepared.plan.clone();
+                admission = Some(prepared);
+            } else {
+                if plan.jumps.len() != 1 {
+                    return Err("当前仅支持单层跳板复用".into());
+                }
+                if plan.target.options.jump_reuse_policy
+                    == cshell_domain::JumpReusePolicy::OnlyExisting
+                {
+                    return Err("没有符合配置和身份要求的已连接跳板；仅复用模式不会新建连接".into());
+                }
+            }
+            transport_plan.target.options.jump_reuse_policy =
+                cshell_domain::JumpReusePolicy::AlwaysNew;
+        }
+        let borrowed = admission.as_mut().and_then(|item| item.borrowed.take());
+        let provider = preflight(&transport_plan, None).map_err(|e| e.detail)?;
+        let (stream, jump) = route_stream(
+            &transport_plan,
+            provider.as_ref(),
+            path,
+            vault,
+            None,
+            borrowed,
+        )
+        .await
+        .map_err(|error| error.detail)?;
         let result = provider
             .scan(stream.ok_or("missing native SSH stream")?)
             .await;
         if let Some(jump) = jump {
             jump.disconnect().await;
         }
+        drop(admission);
         result
     };
     tokio::select! {

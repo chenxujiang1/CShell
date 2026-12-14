@@ -6,7 +6,7 @@ use cosmic_text::{
 };
 use cshell_terminal::{CellWidth, Color, CursorShape, FrameSnapshot, Style};
 use guillotiere::{AllocId, AtlasAllocator, size2};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -82,6 +82,32 @@ struct AtlasDirtyRect {
     max_x: u32,
     max_y: u32,
 }
+
+impl AtlasDirtyRect {
+    fn area(self) -> u64 {
+        u64::from(self.max_x.saturating_sub(self.min_x))
+            * u64::from(self.max_y.saturating_sub(self.min_y))
+    }
+
+    fn union(self, other: Self) -> Self {
+        Self {
+            min_x: self.min_x.min(other.min_x),
+            min_y: self.min_y.min(other.min_y),
+            max_x: self.max_x.max(other.max_x),
+            max_y: self.max_y.max(other.max_y),
+        }
+    }
+
+    fn merge_waste(self, other: Self) -> u64 {
+        self.union(other)
+            .area()
+            .saturating_sub(self.area().saturating_add(other.area()))
+    }
+}
+
+const MAX_DIRTY_MERGE_WASTE_PIXELS: u64 = 4096;
+const MAX_DIRTY_RECTS: usize = 64;
+const SHAPED_CELLS_GENERATION_LIMIT: usize = 2048;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct AtlasUpload {
@@ -169,16 +195,19 @@ struct GlyphAtlas {
     cell_width: f32,
     cell_height: f32,
     font_system: FontSystem,
+    fallback_font_system: FontSystem,
     swash_cache: SwashCache,
     dynamic_glyphs: HashMap<cosmic_text::CacheKey, CachedGlyph>,
+    dynamic_lru: BTreeSet<(u64, cosmic_text::CacheKey)>,
     shaped_cells: HashMap<ShapeKey, Vec<ShapedGlyph>>,
+    shaped_cells_prev: HashMap<ShapeKey, Vec<ShapedGlyph>>,
     dynamic_allocator: AtlasAllocator,
     pinned_glyphs: HashSet<cosmic_text::CacheKey>,
     preserve_frame_pins: bool,
     use_clock: u64,
     evictions: u64,
     revision: u64,
-    dirty: Option<AtlasDirtyRect>,
+    dirty: Vec<AtlasDirtyRect>,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -247,26 +276,31 @@ impl GlyphAtlas {
             };
         }
 
+        let font_system = {
+            // System font discovery can omit the user's CJK faces. Keep
+            // Chinese output renderable without relying on OS font paths.
+            let sources = [
+                fontdb::Source::Binary(Arc::new(epaint_default_fonts::HACK_REGULAR.to_vec())),
+                fontdb::Source::Binary(Arc::new(BUNDLED_CJK_FONT_BYTES.to_vec())),
+            ];
+            let mut font_system = FontSystem::new_with_fonts(sources);
+            font_system.db_mut().set_monospace_family("Hack");
+            font_system
+        };
+        let fallback_font_system = bundled_fallback_fonts(&font_system);
         Ok(Self {
             font_size,
             pixels,
             glyphs,
             cell_width,
             cell_height,
-            font_system: {
-                // System font discovery can omit the user's CJK faces. Keep
-                // Chinese output renderable without relying on OS font paths.
-                let sources = [
-                    fontdb::Source::Binary(Arc::new(epaint_default_fonts::HACK_REGULAR.to_vec())),
-                    fontdb::Source::Binary(Arc::new(BUNDLED_CJK_FONT_BYTES.to_vec())),
-                ];
-                let mut font_system = FontSystem::new_with_fonts(sources);
-                font_system.db_mut().set_monospace_family("Hack");
-                font_system
-            },
+            font_system,
+            fallback_font_system,
             swash_cache: SwashCache::new(),
             dynamic_glyphs: HashMap::new(),
+            dynamic_lru: BTreeSet::new(),
             shaped_cells: HashMap::new(),
+            shaped_cells_prev: HashMap::new(),
             dynamic_allocator: AtlasAllocator::new(size2(
                 ATLAS_WIDTH as i32,
                 (ATLAS_HEIGHT - STATIC_ATLAS_HEIGHT) as i32,
@@ -276,7 +310,7 @@ impl GlyphAtlas {
             use_clock: 0,
             evictions: 0,
             revision: 0,
-            dirty: None,
+            dirty: Vec::new(),
         })
     }
 
@@ -327,6 +361,12 @@ impl GlyphAtlas {
         };
         let shaped = if let Some(shaped) = self.shaped_cells.get(&key) {
             shaped.clone()
+        } else if let Some(shaped) = self.shaped_cells_prev.remove(&key) {
+            if self.shaped_cells.len() >= SHAPED_CELLS_GENERATION_LIMIT {
+                self.shaped_cells_prev = std::mem::take(&mut self.shaped_cells);
+            }
+            self.shaped_cells.insert(key, shaped.clone());
+            shaped
         } else {
             let mut attrs = Attrs::new().family(Family::Monospace);
             if key.bold {
@@ -345,9 +385,8 @@ impl GlyphAtlas {
                 cell_span,
             )
             .or_else(|| {
-                let mut fallback = bundled_fallback_fonts(&self.font_system);
                 shape_checked(
-                    &mut fallback,
+                    &mut self.fallback_font_system,
                     &key.text,
                     &attrs,
                     self.font_size,
@@ -356,8 +395,8 @@ impl GlyphAtlas {
                 )
             })
             .unwrap_or_default();
-            if self.shaped_cells.len() >= 4096 {
-                self.shaped_cells.clear();
+            if self.shaped_cells.len() >= SHAPED_CELLS_GENERATION_LIMIT {
+                self.shaped_cells_prev = std::mem::take(&mut self.shaped_cells);
             }
             self.shaped_cells.insert(key, shaped.clone());
             shaped
@@ -380,7 +419,9 @@ impl GlyphAtlas {
     fn dynamic_glyph(&mut self, cache_key: cosmic_text::CacheKey) -> Option<GlyphInfo> {
         self.use_clock = self.use_clock.saturating_add(1);
         if let Some(cached) = self.dynamic_glyphs.get_mut(&cache_key) {
+            self.dynamic_lru.remove(&(cached.last_used, cache_key));
             cached.last_used = self.use_clock;
+            self.dynamic_lru.insert((self.use_clock, cache_key));
             self.pinned_glyphs.insert(cache_key);
             return Some(cached.glyph);
         }
@@ -398,12 +439,19 @@ impl GlyphAtlas {
         {
             return None;
         }
-        let allocation = self.allocate_dynamic(
-            width.saturating_add(GLYPH_PADDING * 2),
-            height.saturating_add(GLYPH_PADDING * 2),
-        )?;
-        let atlas_x = allocation.rectangle.min.x as u32 + GLYPH_PADDING;
-        let atlas_y = allocation.rectangle.min.y as u32 + STATIC_ATLAS_HEIGHT + GLYPH_PADDING;
+        let slot_width = width.saturating_add(GLYPH_PADDING * 2);
+        let slot_height = height.saturating_add(GLYPH_PADDING * 2);
+        let allocation = self.allocate_dynamic(slot_width, slot_height)?;
+        let slot_x = allocation.rectangle.min.x as u32;
+        let slot_y = allocation.rectangle.min.y as u32 + STATIC_ATLAS_HEIGHT;
+        let atlas_x = slot_x + GLYPH_PADDING;
+        let atlas_y = slot_y + GLYPH_PADDING;
+        let slot_row_bytes = (slot_width * ATLAS_BYTES_PER_PIXEL) as usize;
+        for y in 0..slot_height {
+            let row_start =
+                (((slot_y + y) * ATLAS_WIDTH + slot_x) * ATLAS_BYTES_PER_PIXEL) as usize;
+            self.pixels[row_start..row_start + slot_row_bytes].fill(0);
+        }
         for y in 0..height {
             for x in 0..width {
                 let source_index = (y * width + x) as usize;
@@ -432,8 +480,9 @@ impl GlyphAtlas {
                 last_used: self.use_clock,
             },
         );
+        self.dynamic_lru.insert((self.use_clock, cache_key));
         self.pinned_glyphs.insert(cache_key);
-        self.mark_dirty(atlas_x, atlas_y, width, height);
+        self.mark_dirty(slot_x, slot_y, slot_width, slot_height);
         Some(glyph)
     }
 
@@ -443,12 +492,17 @@ impl GlyphAtlas {
             if let Some(allocation) = self.dynamic_allocator.allocate(requested) {
                 return Some(allocation);
             }
-            let victim = self
-                .dynamic_glyphs
+            if self.dynamic_lru.len() != self.dynamic_glyphs.len() {
+                self.dynamic_lru.clear();
+                for (&cache_key, cached) in &self.dynamic_glyphs {
+                    self.dynamic_lru.insert((cached.last_used, cache_key));
+                }
+            }
+            let &(victim_clock, victim) = self
+                .dynamic_lru
                 .iter()
-                .filter(|(cache_key, _)| !self.pinned_glyphs.contains(cache_key))
-                .min_by_key(|(cache_key, cached)| (cached.last_used, **cache_key))
-                .map(|(cache_key, _)| *cache_key)?;
+                .find(|(_, cache_key)| !self.pinned_glyphs.contains(cache_key))?;
+            self.dynamic_lru.remove(&(victim_clock, victim));
             let evicted = self.dynamic_glyphs.remove(&victim)?;
             self.dynamic_allocator.deallocate(evicted.allocation_id);
             self.evictions = self.evictions.saturating_add(1);
@@ -462,19 +516,40 @@ impl GlyphAtlas {
             max_x: x.saturating_add(width).min(ATLAS_WIDTH),
             max_y: y.saturating_add(height).min(ATLAS_HEIGHT),
         };
-        self.dirty = Some(match self.dirty {
-            Some(current) => AtlasDirtyRect {
-                min_x: current.min_x.min(next.min_x),
-                min_y: current.min_y.min(next.min_y),
-                max_x: current.max_x.max(next.max_x),
-                max_y: current.max_y.max(next.max_y),
-            },
-            None => next,
-        });
+        if next.area() == 0 {
+            return;
+        }
+        if let Some((best_index, best_waste)) = self
+            .dirty
+            .iter()
+            .enumerate()
+            .map(|(index, rect)| (index, rect.merge_waste(next)))
+            .min_by_key(|&(_, waste)| waste)
+            && best_waste <= MAX_DIRTY_MERGE_WASTE_PIXELS
+        {
+            self.dirty[best_index] = self.dirty[best_index].union(next);
+            return;
+        }
+        self.dirty.push(next);
+        if self.dirty.len() > MAX_DIRTY_RECTS {
+            let mut best_pair = (0, 1);
+            let mut best_waste = u64::MAX;
+            for i in 0..self.dirty.len() {
+                for j in (i + 1)..self.dirty.len() {
+                    let waste = self.dirty[i].merge_waste(self.dirty[j]);
+                    if waste < best_waste {
+                        best_waste = waste;
+                        best_pair = (i, j);
+                    }
+                }
+            }
+            let merged = self.dirty[best_pair.0].union(self.dirty[best_pair.1]);
+            self.dirty[best_pair.0] = merged;
+            self.dirty.swap_remove(best_pair.1);
+        }
     }
 
-    fn take_dirty_upload(&mut self) -> Option<AtlasUpload> {
-        let dirty = self.dirty.take()?;
+    fn encode_dirty_rect(&self, dirty: AtlasDirtyRect) -> Option<AtlasUpload> {
         let width = dirty.max_x.saturating_sub(dirty.min_x);
         let height = dirty.max_y.saturating_sub(dirty.min_y);
         if width == 0 || height == 0 {
@@ -491,6 +566,25 @@ impl GlyphAtlas {
             size: [width, height],
             bytes,
         })
+    }
+
+    fn take_dirty_uploads(&mut self) -> Vec<AtlasUpload> {
+        let rects = std::mem::take(&mut self.dirty);
+        rects
+            .into_iter()
+            .filter_map(|dirty| self.encode_dirty_rect(dirty))
+            .collect()
+    }
+
+    #[cfg(test)]
+    fn take_dirty_upload(&mut self) -> Option<AtlasUpload> {
+        while !self.dirty.is_empty() {
+            let dirty = self.dirty.remove(0);
+            if let Some(upload) = self.encode_dirty_rect(dirty) {
+                return Some(upload);
+            }
+        }
+        None
     }
 }
 
@@ -582,9 +676,11 @@ pub fn benchmark_terminal_geometry(
     );
     std::hint::black_box(&vertices);
     let cold = cold_started.elapsed();
-    let atlas_upload_bytes = atlas
-        .take_dirty_upload()
-        .map_or(0, |upload| upload.bytes.len());
+    let atlas_upload_bytes: usize = atlas
+        .take_dirty_uploads()
+        .iter()
+        .map(|upload| upload.bytes.len())
+        .sum();
 
     let iterations = iterations.max(1);
     let warm_started = Instant::now();
@@ -662,6 +758,7 @@ pub fn benchmark_atlas_pressure(
         });
 
     atlas.dynamic_glyphs.clear();
+    atlas.dynamic_lru.clear();
     atlas.dynamic_allocator = AtlasAllocator::new(size2(
         ATLAS_WIDTH as i32,
         (ATLAS_HEIGHT - STATIC_ATLAS_HEIGHT) as i32,
@@ -699,6 +796,7 @@ pub fn benchmark_atlas_pressure(
                 last_used: atlas.use_clock,
             },
         );
+        atlas.dynamic_lru.insert((atlas.use_clock, key));
         atlas.pinned_glyphs.insert(key);
         first_key.get_or_insert(key);
         if evictions_before == 0 && atlas.evictions > 0 {
@@ -753,7 +851,8 @@ fn drain_atlas_upload(
     bytes: &mut u64,
     max_bytes: &mut usize,
 ) -> bool {
-    if let Some(upload) = atlas.take_dirty_upload() {
+    let mut all_valid = true;
+    for upload in atlas.take_dirty_uploads() {
         let valid = upload.bytes.len()
             == (upload.size[0] * upload.size[1] * ATLAS_BYTES_PER_PIXEL) as usize
             && upload.origin[0].saturating_add(upload.size[0]) <= ATLAS_WIDTH
@@ -761,10 +860,9 @@ fn drain_atlas_upload(
         *operations = operations.saturating_add(1);
         *bytes = bytes.saturating_add(upload.bytes.len() as u64);
         *max_bytes = (*max_bytes).max(upload.bytes.len());
-        valid
-    } else {
-        true
+        all_valid &= valid;
     }
+    all_valid
 }
 
 pub fn benchmark_log_geometry(
@@ -795,9 +893,11 @@ pub fn benchmark_log_geometry(
     );
     std::hint::black_box(&vertices);
     let cold = cold_started.elapsed();
-    let atlas_upload_bytes = atlas
-        .take_dirty_upload()
-        .map_or(0, |upload| upload.bytes.len());
+    let atlas_upload_bytes: usize = atlas
+        .take_dirty_uploads()
+        .iter()
+        .map(|upload| upload.bytes.len())
+        .sum();
 
     let iterations = iterations.max(1);
     let warm_started = Instant::now();
@@ -953,8 +1053,41 @@ pub enum PaneContent<'a> {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PaneGeometryKey {
+    Empty {
+        theme: TerminalTheme,
+        viewport: TerminalViewport,
+    },
+    Terminal {
+        generation: u64,
+        theme: TerminalTheme,
+        decorations_revision: u64,
+        cursor_visible: bool,
+        viewport: TerminalViewport,
+        first_row: u16,
+        last_row: u16,
+    },
+    Log {
+        source_id: u64,
+        theme: TerminalTheme,
+        revision: u64,
+        decorations_revision: u64,
+        viewport: TerminalViewport,
+        first_row: usize,
+        last_row: usize,
+        first_viewport_row: usize,
+        cell_offset: u32,
+        layout_columns: u16,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 enum GeometryKey {
-    Panes,
+    Panes {
+        surface_width: u32,
+        surface_height: u32,
+        panes: Vec<PaneGeometryKey>,
+    },
     Terminal {
         generation: u64,
         theme: TerminalTheme,
@@ -996,7 +1129,15 @@ enum GeometryFrame<'a> {
 }
 
 #[derive(Debug)]
+enum PaneGeometrySource {
+    Empty,
+    Terminal(Arc<FrameSnapshot>),
+    Log(Arc<crate::LogPage>),
+}
+
+#[derive(Debug)]
 enum GeometrySource {
+    Panes(Vec<PaneGeometrySource>),
     Terminal(Arc<FrameSnapshot>),
     Log(Arc<crate::LogPage>),
 }
@@ -1008,6 +1149,38 @@ impl GeometrySource {
 
     fn matches_log(&self, frame: &LogSurfaceFrame) -> bool {
         matches!(self, Self::Log(cached) if Arc::ptr_eq(cached, &frame.page))
+    }
+
+    fn matches_panes(&self, frames: &[PaneFrame<'_>]) -> bool {
+        let Self::Panes(cached) = self else {
+            return false;
+        };
+        if cached.len() != frames.len() {
+            return false;
+        }
+        cached
+            .iter()
+            .zip(frames.iter())
+            .all(|(source, pane)| match (source, &pane.content) {
+                (
+                    PaneGeometrySource::Terminal(prev),
+                    PaneContent::Terminal {
+                        frame: Some(frame), ..
+                    },
+                ) => Arc::ptr_eq(prev, &frame.snapshot),
+                (
+                    PaneGeometrySource::Log(prev),
+                    PaneContent::Log {
+                        frame: Some(frame), ..
+                    },
+                ) => Arc::ptr_eq(prev, &frame.page),
+                (
+                    PaneGeometrySource::Empty,
+                    PaneContent::Terminal { frame: None, .. }
+                    | PaneContent::Log { frame: None, .. },
+                ) => true,
+                _ => false,
+            })
     }
 }
 
@@ -1313,7 +1486,7 @@ impl HeadlessTerminalRenderer {
             &TerminalDecorations::default(),
             true,
         );
-        if let Some(upload) = self.atlas.take_dirty_upload() {
+        for upload in self.atlas.take_dirty_uploads() {
             self.queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: &self.atlas_texture,
@@ -1833,17 +2006,7 @@ impl WindowRenderer {
         let viewport = viewport.clamp(self.config.width, self.config.height);
         let multiple = matches!(&frame, GeometryFrame::Panes(_));
         match frame {
-            GeometryFrame::Panes(frames) => {
-                let (vertices, batches) = build_pane_geometry(
-                    frames,
-                    &mut self.atlas,
-                    self.config.width,
-                    self.config.height,
-                );
-                self.upload_geometry(vertices, GeometryKey::Panes);
-                self.geometry_source = None;
-                self.draw_batches = batches;
-            }
+            GeometryFrame::Panes(frames) => self.update_pane_geometry(frames),
             GeometryFrame::Terminal {
                 frame: Some(frame),
                 decorations,
@@ -1973,6 +2136,80 @@ impl WindowRenderer {
         }
     }
 
+    fn update_pane_geometry(&mut self, frames: &[PaneFrame<'_>]) {
+        let width = self.config.width;
+        let height = self.config.height;
+        let panes: Vec<PaneGeometryKey> = frames
+            .iter()
+            .map(|pane| {
+                let viewport = pane.viewport.clamp(width, height);
+                match &pane.content {
+                    PaneContent::Terminal {
+                        frame: Some(frame),
+                        decorations,
+                        cursor_visible,
+                    } => PaneGeometryKey::Terminal {
+                        generation: frame.snapshot.generation,
+                        theme: pane.theme,
+                        decorations_revision: decorations.revision,
+                        cursor_visible: *cursor_visible,
+                        viewport,
+                        first_row: frame.plan.visible_rows.start,
+                        last_row: frame.plan.visible_rows.end,
+                    },
+                    PaneContent::Log {
+                        frame: Some(frame),
+                        decorations,
+                    } => PaneGeometryKey::Log {
+                        source_id: frame.page.source_id.0,
+                        theme: pane.theme,
+                        revision: frame.page.revision,
+                        decorations_revision: decorations.revision,
+                        viewport,
+                        first_row: frame.visible_rows.start,
+                        last_row: frame.visible_rows.end,
+                        first_viewport_row: frame.first_viewport_row,
+                        cell_offset: frame.cell_offset,
+                        layout_columns: frame.layout_columns,
+                    },
+                    _ => PaneGeometryKey::Empty {
+                        theme: pane.theme,
+                        viewport,
+                    },
+                }
+            })
+            .collect();
+        let key = GeometryKey::Panes {
+            surface_width: width,
+            surface_height: height,
+            panes,
+        };
+        if self.geometry_key.as_ref() == Some(&key)
+            && self
+                .geometry_source
+                .as_ref()
+                .is_some_and(|cached| cached.matches_panes(frames))
+        {
+            return;
+        }
+        let (vertices, batches) = build_pane_geometry(frames, &mut self.atlas, width, height);
+        self.upload_geometry(vertices, key);
+        let sources = frames
+            .iter()
+            .map(|pane| match &pane.content {
+                PaneContent::Terminal {
+                    frame: Some(frame), ..
+                } => PaneGeometrySource::Terminal(Arc::clone(&frame.snapshot)),
+                PaneContent::Log {
+                    frame: Some(frame), ..
+                } => PaneGeometrySource::Log(Arc::clone(&frame.page)),
+                _ => PaneGeometrySource::Empty,
+            })
+            .collect();
+        self.geometry_source = Some(GeometrySource::Panes(sources));
+        self.draw_batches = batches;
+    }
+
     fn update_geometry(
         &mut self,
         frame: &TerminalSurfaceFrame,
@@ -1993,7 +2230,7 @@ impl WindowRenderer {
         };
         // Generations are local to each session. Retain the Arc so identity
         // cannot be recycled while its geometry is cached.
-        if self.geometry_key == Some(key)
+        if self.geometry_key.as_ref() == Some(&key)
             && self
                 .geometry_source
                 .as_ref()
@@ -2038,7 +2275,7 @@ impl WindowRenderer {
         };
         // Page revisions and source IDs are local to their owning session.
         // Keep the actual page alive to fence equal IDs and allocator reuse.
-        if self.geometry_key == Some(key)
+        if self.geometry_key.as_ref() == Some(&key)
             && self
                 .geometry_source
                 .as_ref()
@@ -2061,7 +2298,7 @@ impl WindowRenderer {
 
     fn upload_geometry(&mut self, vertices: Vec<Vertex>, key: GeometryKey) {
         if self.uploaded_atlas_revision != self.atlas.revision {
-            if let Some(upload) = self.atlas.take_dirty_upload() {
+            for upload in self.atlas.take_dirty_uploads() {
                 self.queue.write_texture(
                     wgpu::TexelCopyTextureInfo {
                         texture: &self.atlas_texture,
@@ -2572,6 +2809,15 @@ fn build_log_vertices_themed(
             .saturating_mul(6),
     );
     let mut ink_vertices = Vec::new();
+    let highlights_by_line = if decorations.highlights.is_empty() {
+        HashMap::new()
+    } else {
+        let mut by_line: HashMap<u64, Vec<&crate::LogHighlight>> = HashMap::new();
+        for span in decorations.highlights.iter() {
+            by_line.entry(span.line_id).or_default().push(span);
+        }
+        by_line
+    };
     for (relative_row, visual_index) in rows.enumerate() {
         let Some(visual_row) = frame.visual_rows.get(visual_index) else {
             continue;
@@ -2606,6 +2852,9 @@ fn build_log_vertices_themed(
             .selection_ranges
             .iter()
             .find(|s| s.line_id == row.line_id);
+        let line_highlights = highlights_by_line
+            .get(&row.line_id)
+            .map_or(&[][..], Vec::as_slice);
         let mut cell_column = visual_row.start_cell;
         let mut style_index = row
             .style_spans
@@ -2655,10 +2904,8 @@ fn build_log_vertices_themed(
                 std::mem::swap(&mut foreground, &mut background);
             }
             let mut highlight_underline = false;
-            for span in decorations.highlights.iter().filter(|s| {
-                s.line_id == row.line_id
-                    && (s.range.start as usize) < grapheme_end
-                    && byte_index < (s.range.end as usize)
+            for span in line_highlights.iter().copied().filter(|s| {
+                (s.range.start as usize) < grapheme_end && byte_index < (s.range.end as usize)
             }) {
                 if let Some(color) = span.style.foreground {
                     foreground = linear_rgb(color);
@@ -3747,6 +3994,19 @@ mod tests {
         assert_eq!(upload.size, [12, 9]);
         assert_eq!(upload.bytes.len(), 12 * 9 * 4);
         assert!(atlas.take_dirty_upload().is_none());
+    }
+
+    #[test]
+    fn scattered_dirty_glyph_regions_stay_split_instead_of_uploading_entire_atlas() {
+        let mut atlas = GlyphAtlas::build().unwrap_or_else(|error| panic!("{error}"));
+        atlas.mark_dirty(2, 194, 16, 16);
+        atlas.mark_dirty(2020, 2020, 16, 16);
+
+        let uploads = atlas.take_dirty_uploads();
+        assert_eq!(uploads.len(), 2);
+        let total_bytes: usize = uploads.iter().map(|upload| upload.bytes.len()).sum();
+        assert_eq!(total_bytes, 2 * 16 * 16 * 4);
+        assert!(atlas.take_dirty_uploads().is_empty());
     }
 
     #[test]

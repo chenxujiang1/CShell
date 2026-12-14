@@ -28,26 +28,52 @@ impl ProcessTree {
         Ok(Self { pgid, active: true })
     }
 
-    pub(super) fn terminate(&mut self, foreground_pgid: Option<libc::pid_t>) -> io::Result<()> {
+    pub(super) fn terminate(
+        &mut self,
+        foreground_pgid: Option<libc::pid_t>,
+        mut try_reap_child: impl FnMut(),
+    ) -> io::Result<()> {
         if !self.active {
             return Ok(());
         }
+        // Confirm process-group ownership BEFORE reaping the direct child so a
+        // zombie group leader still reports `getsid(self.pgid) == self.pgid`
+        // while same-PGID background descendants remain alive.
         let root_pgid = (self.session_id(self.pgid) == Some(self.pgid)).then_some(self.pgid);
         let foreground_pgid = foreground_pgid.filter(|pgid| {
             *pgid != self.pgid && *pgid > 0 && self.session_id(*pgid) == Some(self.pgid)
         });
-        self.signal_group(foreground_pgid, libc::SIGTERM)?;
-        self.signal_group(root_pgid, libc::SIGTERM)?;
+        try_reap_child();
+        let mut first_error = None;
+        keep_first_error(
+            &mut first_error,
+            self.signal_group(foreground_pgid, libc::SIGTERM),
+        );
+        keep_first_error(
+            &mut first_error,
+            self.signal_group(root_pgid, libc::SIGTERM),
+        );
         let deadline = Instant::now() + TERM_GRACE;
-        while (self.group_exists(foreground_pgid)? || self.group_exists(root_pgid)?)
-            && Instant::now() < deadline
-        {
+        while Instant::now() < deadline {
+            try_reap_child();
+            let fg_alive = self.group_exists(foreground_pgid).unwrap_or(false);
+            let root_alive = self.group_exists(root_pgid).unwrap_or(false);
+            if !fg_alive && !root_alive {
+                break;
+            }
             thread::sleep(Duration::from_millis(10));
         }
-        self.signal_group(foreground_pgid, libc::SIGKILL)?;
-        self.signal_group(root_pgid, libc::SIGKILL)?;
+        keep_first_error(
+            &mut first_error,
+            self.signal_group(foreground_pgid, libc::SIGKILL),
+        );
+        keep_first_error(
+            &mut first_error,
+            self.signal_group(root_pgid, libc::SIGKILL),
+        );
+        try_reap_child();
         self.active = false;
-        Ok(())
+        first_error.map_or(Ok(()), Err)
     }
 
     fn signal_group(&self, pgid: Option<libc::pid_t>, signal: libc::c_int) -> io::Result<()> {
@@ -116,12 +142,24 @@ impl ProcessTree {
     }
 }
 
+fn keep_first_error(first: &mut Option<io::Error>, result: io::Result<()>) {
+    if let Err(error) = result {
+        first.get_or_insert(error);
+    }
+}
+
 impl Drop for ProcessTree {
     fn drop(&mut self) {
-        if self.active {
+        if self.active && self.session_id(self.pgid) == Some(self.pgid) {
             let _ = self.signal_group(Some(self.pgid), libc::SIGKILL);
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn pid_alive(pid: libc::pid_t) -> bool {
+    // SAFETY: signal 0 only probes whether the positive test PID still exists.
+    unsafe { libc::kill(pid, 0) == 0 }
 }
 
 #[cfg(test)]

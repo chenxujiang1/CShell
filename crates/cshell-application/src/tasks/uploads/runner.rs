@@ -186,13 +186,7 @@ impl BatchUploadRunner {
             .into_iter()
             .find(|row| row.host_id == host)
             .ok_or(UploadRepositoryError::Missing)?;
-        if row.revision != revision
-            || row.phase != UploadPhase::Unknown
-            || !row.temporary_owned
-            || row.verified
-            || row.intent == UploadIntent::Publish
-            || row.committed
-        {
+        if row.revision != revision || !row.can_resume() {
             return Err(UploadRepositoryError::Conflict);
         }
         self.target(&snapshot, row, true, cancel, tokio::time::Instant::now())
@@ -208,24 +202,10 @@ impl BatchUploadRunner {
     ) -> Result<(), UploadRepositoryError> {
         let lease = loop {
             if cancel.reason().is_some() {
-                if row.phase == UploadPhase::Pending {
-                    self.checkpoint(snapshot, &mut row, |next| {
-                        next.phase = UploadPhase::Cancelled;
-                        next.reason = Some(UploadReason::Cancelled);
-                    })
-                    .await?;
-                }
-                return Ok(());
+                return self.fail(snapshot, &mut row, UploadReason::Cancelled).await;
             }
             if queued_at.elapsed() >= Duration::from_millis(snapshot.definition.queue_timeout_ms) {
-                if row.phase == UploadPhase::Pending {
-                    self.checkpoint(snapshot, &mut row, |next| {
-                        next.phase = UploadPhase::Failed;
-                        next.reason = Some(UploadReason::Timeout);
-                    })
-                    .await?;
-                }
-                return Ok(());
+                return self.fail(snapshot, &mut row, UploadReason::Timeout).await;
             }
             if let Some(lease) = self
                 .budget
@@ -249,15 +229,8 @@ impl BatchUploadRunner {
         let mut remote = match connected {
             Ok(remote) => remote,
             Err(reason) => {
-                if row.phase == UploadPhase::Pending {
-                    self.checkpoint(snapshot, &mut row, |next| {
-                        next.phase = UploadPhase::Failed;
-                        next.reason = Some(reason);
-                    })
-                    .await?;
-                }
                 drop(lease);
-                return Ok(());
+                return self.fail(snapshot, &mut row, reason).await;
             }
         };
         let outcome = tokio::select! {
@@ -274,15 +247,27 @@ impl BatchUploadRunner {
         match outcome {
             Ok(()) => Ok(()),
             Err(Fault::Storage(error)) => Err(error),
-            Err(Fault::Transfer(reason)) => {
-                if row.phase == UploadPhase::Unknown {
-                    return self
-                        .checkpoint(snapshot, &mut row, |next| {
-                            next.reason = Some(reason);
-                        })
-                        .await;
-                }
-                self.checkpoint(snapshot, &mut row, |next| {
+            Err(Fault::Transfer(reason)) => self.fail(snapshot, &mut row, reason).await,
+        }
+    }
+    async fn fail(
+        &self,
+        snapshot: &BatchUploadSnapshot,
+        row: &mut UploadTarget,
+        reason: UploadReason,
+    ) -> Result<(), UploadRepositoryError> {
+        let mut retried = false;
+        loop {
+            if row.phase == UploadPhase::Succeeded {
+                return Ok(());
+            }
+            let result = if row.phase == UploadPhase::Unknown {
+                self.checkpoint(snapshot, row, |next| {
+                    next.reason = Some(reason);
+                })
+                .await
+            } else {
+                self.checkpoint(snapshot, row, |next| {
                     next.reason = Some(reason);
                     next.phase = if next.committed {
                         next.intent = UploadIntent::Cleanup;
@@ -302,6 +287,24 @@ impl BatchUploadRunner {
                     };
                 })
                 .await
+            };
+            match result {
+                Ok(()) => return Ok(()),
+                Err(UploadRepositoryError::Conflict) if !retried => {
+                    // Cancellation or timeout may have dropped `transfer()` after
+                    // an in-flight `checkpoint()` committed the next revision.
+                    let (_, rows) = self.load(snapshot.id).await?;
+                    let latest = rows
+                        .into_iter()
+                        .find(|candidate| candidate.host_id == row.host_id)
+                        .ok_or(UploadRepositoryError::Missing)?;
+                    if latest.revision <= row.revision {
+                        return Err(UploadRepositoryError::Conflict);
+                    }
+                    *row = latest;
+                    retried = true;
+                }
+                Err(error) => return Err(error),
             }
         }
     }
@@ -652,39 +655,51 @@ impl BatchUploadRunner {
                 next.committed = true;
                 next.adopted = true;
                 next.publication = publication;
+                next.reason = None;
             })
             .await?;
         }
-        if row.phase != UploadPhase::Committed && row.phase != UploadPhase::CleanupRequired {
+        if row.phase != UploadPhase::CleanupRequired {
             self.checkpoint(snapshot, row, |next| {
+                if !next.committed {
+                    next.cleanup_origin = Some(match next.phase {
+                        UploadPhase::Failed => CleanupPriorPhase::Failed,
+                        UploadPhase::Cancelled => CleanupPriorPhase::Cancelled,
+                        _ => CleanupPriorPhase::Unknown,
+                    });
+                    next.cleanup_cancelled = None;
+                }
+                next.cleanup_error = None;
                 next.phase = UploadPhase::CleanupRequired;
                 next.intent = UploadIntent::Cleanup;
             })
             .await?;
         }
-        match tokio::time::timeout(Duration::from_secs(30), remote.cleanup(&temporary)).await {
-            Ok(Ok(())) => {
+        let cleanup =
+            tokio::time::timeout(Duration::from_secs(30), remote.cleanup(&temporary)).await;
+        if !matches!(cleanup, Ok(Ok(()))) {
+            let needs_reason = row.committed && row.reason != Some(UploadReason::Cleanup);
+            if row.cleanup_error != Some(UploadReason::Cleanup) || needs_reason {
                 self.checkpoint(snapshot, row, |next| {
-                    next.phase = if next.committed {
-                        UploadPhase::Succeeded
-                    } else {
-                        UploadPhase::Failed
-                    };
-                    next.temporary_cleaned = true;
-                    next.intent = UploadIntent::Cleanup;
-                })
-                .await
-            }
-            _ => {
-                if row.phase == UploadPhase::Committed {
-                    self.checkpoint(snapshot, row, |next| {
-                        next.phase = UploadPhase::CleanupRequired;
+                    next.cleanup_error = Some(UploadReason::Cleanup);
+                    if next.committed {
                         next.reason = Some(UploadReason::Cleanup);
-                    })
-                    .await?;
-                }
-                Err(UploadRepositoryError::Unavailable)
+                    }
+                })
+                .await?;
             }
+            return Err(UploadRepositoryError::Unavailable);
         }
+        self.checkpoint(snapshot, row, |next| {
+            next.phase = next.cleaned_phase();
+            next.cleanup_origin = None;
+            next.cleanup_cancelled = None;
+            next.cleanup_error = None;
+            next.temporary_cleaned = true;
+            if next.committed {
+                next.reason = None;
+            }
+        })
+        .await
     }
 }

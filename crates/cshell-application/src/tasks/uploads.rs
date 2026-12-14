@@ -221,6 +221,13 @@ pub enum UploadReason {
     Restarted,
     Invalid,
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CleanupPriorPhase {
+    Failed,
+    Cancelled,
+    Unknown,
+}
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UploadTarget {
@@ -238,9 +245,46 @@ pub struct UploadTarget {
     pub adopted: bool,
     pub temporary_cleaned: bool,
     pub reason: Option<UploadReason>,
+    /// Prior phase recorded before entering temporary-file cleanup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanup_origin: Option<CleanupPriorPhase>,
+    /// Legacy prior-cancellation marker kept for backward-compatible deserialization only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanup_cancelled: Option<bool>,
+    /// Cleanup attempt failure recorded while awaiting temporary-file cleanup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanup_error: Option<UploadReason>,
     pub updated_at_ms: u64,
 }
 impl UploadTarget {
+    /// Returns the v1 IPC representation without internal cleanup-recovery fields.
+    #[must_use]
+    pub fn for_v1_ipc(&self) -> Self {
+        let mut public = self.clone();
+        public.cleanup_origin = None;
+        public.cleanup_cancelled = None;
+        public.cleanup_error = None;
+        public
+    }
+
+    pub(super) fn cleaned_phase(&self) -> UploadPhase {
+        if self.committed {
+            UploadPhase::Succeeded
+        } else {
+            match self.cleanup_origin {
+                Some(CleanupPriorPhase::Failed) => UploadPhase::Failed,
+                Some(CleanupPriorPhase::Cancelled) => UploadPhase::Cancelled,
+                Some(CleanupPriorPhase::Unknown) => UploadPhase::Unknown,
+                None => match self.cleanup_cancelled {
+                    Some(true) => UploadPhase::Cancelled,
+                    // Legacy records with `None` or ambiguous `Some(false)` lack independent
+                    // evidence distinguishing `Failed` from `Unknown`; preserve uncertainty.
+                    Some(false) | None => UploadPhase::Unknown,
+                },
+            }
+        }
+    }
+
     #[must_use]
     pub fn can_resume(&self) -> bool {
         self.phase == UploadPhase::Unknown
@@ -289,6 +333,9 @@ impl UploadTarget {
             adopted: false,
             temporary_cleaned: false,
             reason: None,
+            cleanup_origin: None,
+            cleanup_cancelled: None,
+            cleanup_error: None,
             updated_at_ms: snapshot.created_at_ms,
         }
     }
@@ -333,6 +380,13 @@ impl UploadTarget {
             || self.verified && (!self.temporary_owned || self.bytes != snapshot.definition.size)
             || self.committed && !self.verified
             || self.adopted && !self.committed
+            || self.cleanup_origin.is_some()
+                && (self.phase != UploadPhase::CleanupRequired || self.committed)
+            || self.cleanup_cancelled.is_some()
+                && (self.phase != UploadPhase::CleanupRequired
+                    || self.committed
+                    || self.cleanup_origin.is_some())
+            || self.cleanup_error.is_some() && self.phase != UploadPhase::CleanupRequired
             || self.temporary_cleaned && !self.temporary_owned
             || self.phase == UploadPhase::Succeeded && !self.temporary_cleaned
             || matches!(
@@ -374,6 +428,27 @@ impl UploadTarget {
             || self.verified && !next.verified
             || self.committed && !next.committed
             || self.adopted && !next.adopted
+            || next.phase == UploadPhase::CleanupRequired
+                && if self.phase == UploadPhase::CleanupRequired {
+                    next.cleanup_origin != self.cleanup_origin
+                        || next.cleanup_cancelled != self.cleanup_cancelled
+                } else {
+                    next.cleanup_cancelled.is_some()
+                        || next.cleanup_origin
+                            != if self.committed {
+                                None
+                            } else {
+                                match self.phase {
+                                    UploadPhase::Failed => Some(CleanupPriorPhase::Failed),
+                                    UploadPhase::Cancelled => Some(CleanupPriorPhase::Cancelled),
+                                    UploadPhase::Unknown => Some(CleanupPriorPhase::Unknown),
+                                    _ => None,
+                                }
+                            }
+                }
+            || next.phase == UploadPhase::CleanupRequired
+                && self.phase != UploadPhase::CleanupRequired
+                && next.cleanup_error.is_some()
             || self.temporary_cleaned && !next.temporary_cleaned
         {
             return Err(TaskError::Transition);
@@ -410,13 +485,10 @@ impl UploadTarget {
                 next.phase,
                 UploadPhase::Succeeded | UploadPhase::CleanupRequired
             ),
-            UploadPhase::CleanupRequired => matches!(
-                next.phase,
-                UploadPhase::CleanupRequired
-                    | UploadPhase::Succeeded
-                    | UploadPhase::Failed
-                    | UploadPhase::Cancelled
-            ),
+            UploadPhase::CleanupRequired => {
+                next.phase == UploadPhase::CleanupRequired
+                    || next.temporary_cleaned && next.phase == self.cleaned_phase()
+            }
             UploadPhase::Failed | UploadPhase::Cancelled => {
                 next.phase == UploadPhase::CleanupRequired
                     && self.temporary_owned
@@ -426,14 +498,20 @@ impl UploadTarget {
                 next.phase == UploadPhase::Unknown
                     || (next.phase == UploadPhase::Writing
                         && self.temporary_owned
+                        && !self.temporary_cleaned
                         && !self.verified
+                        && !self.committed
                         && self.intent != UploadIntent::Publish)
                     || (next.phase == UploadPhase::Committed
                         && next.adopted
+                        && self.temporary_owned
+                        && !self.temporary_cleaned
                         && self.intent == UploadIntent::Publish
-                        && self.verified)
+                        && self.verified
+                        && !self.committed)
                     || (next.phase == UploadPhase::CleanupRequired
                         && self.temporary_owned
+                        && !self.temporary_cleaned
                         && self.intent != UploadIntent::Publish)
             }
             UploadPhase::Succeeded => false,
@@ -463,7 +541,10 @@ impl UploadTarget {
                 && !(self.phase == UploadPhase::CleanupRequired
                     && matches!(
                         next.phase,
-                        UploadPhase::Succeeded | UploadPhase::Failed | UploadPhase::Cancelled
+                        UploadPhase::Succeeded
+                            | UploadPhase::Failed
+                            | UploadPhase::Unknown
+                            | UploadPhase::Cancelled
                     ))
         {
             return Err(TaskError::Transition);

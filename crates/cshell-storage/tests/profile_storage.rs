@@ -374,6 +374,14 @@ async fn verified_backup_restores_previous_catalog_and_bad_copy_is_rejected()
     repository.commit(1, changed.snapshot()).await?;
     repository.close().await;
 
+    let journal = temp.path().join("cshell.db-journal");
+    tokio::fs::write(&journal, b"leftover rollback journal").await?;
+    assert!(matches!(
+        restore_backup(&path, &backup).await,
+        Err(StorageError::LiveJournal)
+    ));
+    tokio::fs::remove_file(&journal).await?;
+
     restore_backup(&path, &backup).await?;
     let restored = SqliteProfileRepository::open(&path).await?;
     let snapshot = restored.load().await?;

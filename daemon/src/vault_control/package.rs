@@ -86,13 +86,13 @@ impl VaultController {
         generation: u64,
     ) -> Result<(), VaultError> {
         self.ensure_owned()?;
-        // Wait behind any KDF before taking the publication gate, then verify
-        // the generation so a manual lock or program exit rejects stale restores.
-        let mut state = self.guard();
+        // Acquire `commit_gate` before `state` (`self.guard()`) to match `commit_auth`
+        // and prevent an AB-BA deadlock against concurrent authenticated edits.
         let _gate = self
             .commit_gate
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.guard();
         if self.epoch.load(Ordering::Acquire) != generation {
             return Err(VaultError::AlreadyExists);
         }

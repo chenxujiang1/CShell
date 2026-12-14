@@ -63,7 +63,7 @@ impl DesktopApp {
             || self.zmodem.blocks_input()
             || self.keyboard_auth.blocks_input()
             || self.view_model.help_open()
-            || self.view_model.confirm_terminate
+            || self.view_model.confirm_open()
             || self.view_model.tab_navigator.open
             || self.pending_paste.is_some()
             || self.terminal_tools_panel.open

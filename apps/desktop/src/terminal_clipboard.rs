@@ -544,6 +544,8 @@ impl DesktopApp {
                         text,
                         session_id,
                         session_title,
+                        local_only: false,
+                        target_tab: self.current_workspace_tab,
                     });
                     self.view_model.input_warning = None;
                 } else {

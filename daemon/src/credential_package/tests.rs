@@ -240,8 +240,9 @@ async fn encrypted_export_json_remapping_preview_and_atomic_restore_use_real_sto
 #[test]
 fn restore_groups_skip_replace_capacity_and_stale_state_are_atomic() {
     let directory = tempfile::tempdir().unwrap();
-    let controller =
-        crate::vault_control::VaultController::new(directory.path().join("master.vault"));
+    let controller = crate::vault_control::VaultController::new(
+        directory.path().join("credentials").join("master.vault"),
+    );
     controller.create(&password(), 0).unwrap();
     let first = target(ProfileId::new());
     let second = target(ProfileId::new());

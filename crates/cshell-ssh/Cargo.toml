@@ -20,7 +20,7 @@ cshell-application = { path = "../cshell-application" }
 cshell-sftp = { path = "../cshell-sftp" }
 hmac.workspace = true
 md5 = "=0.8.1"
-pkcs8 = { version = "=0.11.0", features = ["std"] }
+pkcs8 = { version = "=0.11.0", features = ["pem", "pkcs5", "std"] }
 russh.workspace = true
 serde.workspace = true
 zeroize.workspace = true
@@ -36,7 +36,6 @@ tempfile.workspace = true
 
 [dev-dependencies]
 futures.workspace = true
-rand.workspace = true
 russh-sftp.workspace = true
 
 [lints]

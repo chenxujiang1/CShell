@@ -94,10 +94,10 @@ impl TerminalFrameSubscription {
         let full = FullFrame::from_terminal_snapshot(self.session_id, &current);
         let Ok(delta) = FrameDelta::between_terminal_snapshots(self.session_id, base, &current)
         else {
-            return Some(self.emit_full(current));
+            return Some(self.finish_full(current, full));
         };
         if delta.payload.len() >= full.payload.len() {
-            return Some(self.emit_full(current));
+            return Some(self.finish_full(current, full));
         }
 
         self.last_delivered = Some(current);
@@ -114,6 +114,10 @@ impl TerminalFrameSubscription {
 
     fn emit_full(&mut self, snapshot: FrameSnapshot) -> SubscriptionFrame {
         let frame = FullFrame::from_terminal_snapshot(self.session_id, &snapshot);
+        self.finish_full(snapshot, frame)
+    }
+
+    fn finish_full(&mut self, snapshot: FrameSnapshot, frame: FullFrame) -> SubscriptionFrame {
         self.last_delivered = Some(snapshot);
         self.stats.frames_emitted = self.stats.frames_emitted.saturating_add(1);
         self.stats.full_recoveries = self.stats.full_recoveries.saturating_add(1);

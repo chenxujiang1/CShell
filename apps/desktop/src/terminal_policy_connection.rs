@@ -47,18 +47,25 @@ impl Connection {
             runtime.block_on(async{loop{
                 let command=tokio::select!{biased;_=stopped.changed()=>break,c=receiver.recv()=>match c{Some(c)=>c,None=>break}};
                 let apply=command.request.operation==Op::Apply as i32;
+                let background_poll=!command.explicit&&command.request.operation==Op::Get as i32;
                 let result=tokio::select!{biased;_=stopped.changed()=>break,r=query(&config,&command)=>r};
-                let mut view=shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);view.busy=false;view.generation=view.generation.wrapping_add(1);
+                let mut view=shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);view.busy=false;
+                let mut changed=!background_poll;
                 match result{
                     Ok(TerminalPolicyReply::Catalog(catalog))=>{
-                        if view.catalog.as_ref().is_some_and(|old|old.catalog.revision>catalog.catalog.revision){view.error=Some("策略版本回退，请恢复原目录".into());view.writable=false;}
-                        else{if apply{view.saved=Some(Arc::new(catalog.catalog.clone()));}
-if apply||view.catalog.as_ref().is_none_or(|old|old.catalog.revision!=catalog.catalog.revision||old.profile_revision!=catalog.profile_revision||old.host_revision!=catalog.host_revision){view.preview=None;view.report=None;}view.catalog=Some(Arc::new(catalog));view.error=None;if command.explicit&&command.request.operation==Op::Get as i32{view.writable=true;}}
+                        if view.catalog.as_ref().is_some_and(|old|old.catalog.revision>catalog.catalog.revision){view.error=Some("策略版本回退，请恢复原目录".into());view.writable=false;changed=true;}
+                        else{
+                            if view.catalog.as_deref()!=Some(&catalog)||view.error.is_some(){changed=true;}
+                            if apply{view.saved=Some(Arc::new(catalog.catalog.clone()));}
+if apply||view.catalog.as_ref().is_none_or(|old|old.catalog.revision!=catalog.catalog.revision||old.profile_revision!=catalog.profile_revision||old.host_revision!=catalog.host_revision){view.preview=None;view.report=None;}
+                            if changed||view.catalog.is_none(){view.catalog=Some(Arc::new(catalog));}
+                            view.error=None;if command.explicit&&command.request.operation==Op::Get as i32{view.writable=true;changed=true;}}
                     },
-                    Ok(TerminalPolicyReply::Preview(p))=>{view.preview=Some(Arc::new(p));view.preview_epoch=command.epoch;view.error=None;},
-                    Ok(TerminalPolicyReply::Resolved(r))=>{view.report=Some(Arc::new(r));view.report_epoch=command.epoch;view.error=None;},
-                    Err(error)=>{view.error=Some(error);if apply{view.preview=None;view.writable=false;}else if command.request.operation==Op::Preview as i32{view.preview=None;}else if command.request.operation==Op::Resolve as i32{view.report=None;}}
+                    Ok(TerminalPolicyReply::Preview(p))=>{view.preview=Some(Arc::new(p));view.preview_epoch=command.epoch;view.error=None;changed=true;},
+                    Ok(TerminalPolicyReply::Resolved(r))=>{view.report=Some(Arc::new(r));view.report_epoch=command.epoch;view.error=None;changed=true;},
+                    Err(error)=>{if view.error.as_deref()!=Some(error.as_str()){changed=true;}view.error=Some(error);if apply{view.preview=None;view.writable=false;changed=true;}else if command.request.operation==Op::Preview as i32{view.preview=None;changed=true;}else if command.request.operation==Op::Resolve as i32{view.report=None;changed=true;}}
                 }
+                if changed{view.generation=view.generation.wrapping_add(1);}
             }});
         })?;
         Ok(Self {

@@ -63,21 +63,91 @@ pub(super) fn normalize(encoded: &str) -> Zeroizing<String> {
     output
 }
 
+fn validate_openssh_cost(key: &PrivateKey) -> Result<(), crate::SshError> {
+    use russh::keys::ssh_key::Kdf;
+    match key.kdf() {
+        Kdf::None => Ok(()),
+        Kdf::Bcrypt { salt, rounds } if (1..=128).contains(rounds) && salt.len() <= 64 => Ok(()),
+        _ => Err(crate::SshError::KeyDerivationLimit),
+    }
+}
+
+pub(super) fn decode_pem_private_key(
+    encoded: &str,
+    passphrase: Option<&str>,
+) -> Result<PrivateKey, crate::SshError> {
+    use crate::SshError;
+    use pkcs8::pkcs5::{EncryptionScheme, pbes2::Kdf};
+    use russh::keys::Error as KeyError;
+
+    if encoded.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----") {
+        let key = PrivateKey::from_openssh(encoded)
+            .map_err(|error| SshError::PrivateKey(error.into()))?;
+        validate_openssh_cost(&key)?;
+        if key.is_encrypted() {
+            let phrase = passphrase.ok_or(SshError::PrivateKey(KeyError::KeyIsEncrypted))?;
+            return key
+                .decrypt(phrase)
+                .map_err(|error| SshError::PrivateKey(error.into()));
+        }
+        return Ok(key);
+    }
+
+    let (label, document) = pkcs8::SecretDocument::from_pem(encoded)
+        .map_err(|error| SshError::PrivateKey(KeyError::from(pkcs8::Error::from(error))))?;
+    if !matches!(
+        label,
+        "PRIVATE KEY" | "ENCRYPTED PRIVATE KEY" | "EC PRIVATE KEY"
+    ) {
+        return Err(SshError::PrivateKey(KeyError::CouldNotReadKey));
+    }
+    if passphrase.is_some() {
+        let encrypted = document
+            .decode_msg::<pkcs8::EncryptedPrivateKeyInfoRef<'_>>()
+            .map_err(|error| SshError::PrivateKey(KeyError::from(pkcs8::Error::from(error))))?;
+        let allowed = match encrypted.encryption_algorithm {
+            EncryptionScheme::Pbes2(parameters) => match parameters.kdf {
+                Kdf::Pbkdf2(params) => (1..=1_000_000).contains(&params.iteration_count),
+                Kdf::Scrypt(params) => {
+                    if params.cost_parameter < 2
+                        || !params.cost_parameter.is_power_of_two()
+                        || params.block_size == 0
+                        || params.parallelization == 0
+                    {
+                        return Err(SshError::KeyDerivationLimit);
+                    }
+                    let memory_units = params
+                        .cost_parameter
+                        .checked_mul(u64::from(params.block_size));
+                    memory_units.is_some_and(|units| {
+                        units <= (64 * 1024 * 1024 / 128)
+                            && units
+                                .checked_mul(u64::from(params.parallelization))
+                                .is_some_and(|work| work <= (1 << 21))
+                    })
+                }
+                _ => false,
+            },
+            _ => false,
+        };
+        if !allowed {
+            return Err(SshError::KeyDerivationLimit);
+        }
+    } else if label == "ENCRYPTED PRIVATE KEY" {
+        return Err(SshError::PrivateKey(KeyError::KeyIsEncrypted));
+    }
+    // Use the same bounded DER document for inspection and decoding.
+    russh::keys::pkcs8::decode_pkcs8(document.as_bytes(), passphrase.map(str::as_bytes))
+        .map_err(SshError::PrivateKey)
+}
+
 impl SshPrivateKey {
     pub fn validate_managed_import_cost(encoded: &str) -> Result<(), PrivateKeyImportError> {
-        use russh::keys::ssh_key::Kdf;
         let normalized = normalize(encoded);
-        let encoded = normalized.as_str();
-        if encoded.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----") {
-            let key =
-                PrivateKey::from_openssh(encoded).map_err(|_| PrivateKeyImportError::Format)?;
-            match key.kdf() {
-                Kdf::None => {}
-                Kdf::Bcrypt { salt, rounds } if (1..=128).contains(rounds) && salt.len() <= 64 => {}
-                _ => {
-                    return Err(PrivateKeyImportError::Limit);
-                }
-            }
+        if normalized.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----") {
+            let key = PrivateKey::from_openssh(normalized.as_str())
+                .map_err(|_| PrivateKeyImportError::Format)?;
+            validate_openssh_cost(&key).map_err(|_| PrivateKeyImportError::Limit)?;
         }
         Ok(())
     }
@@ -135,7 +205,8 @@ impl SshPrivateKey {
             | SshError::PrivateKey(
                 KeyError::UnsupportedKeyType { .. } | KeyError::UnknownAlgorithm(_),
             ) => PrivateKeyImportError::Unsupported,
-            SshError::Ppk(PpkError::Limit | PpkError::RsaParameters)
+            SshError::KeyDerivationLimit
+            | SshError::Ppk(PpkError::Limit | PpkError::RsaParameters)
             | SshError::RsaKey(RsaKeyError::Parameters) => PrivateKeyImportError::Limit,
             SshError::RsaKey(RsaKeyError::ModulusBits) => {
                 PrivateKeyImportError::Legacy(crate::LegacyPemError::ModulusBits)

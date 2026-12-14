@@ -223,9 +223,46 @@ pub struct DownloadTarget {
     pub adopted: bool,
     pub temporary_cleaned: bool,
     pub reason: Option<DownloadReason>,
+    /// Prior phase recorded before entering temporary-file cleanup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanup_origin: Option<CleanupPriorPhase>,
+    /// Legacy prior-cancellation marker kept for backward-compatible deserialization only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanup_cancelled: Option<bool>,
+    /// Cleanup attempt failure recorded while awaiting temporary-file cleanup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanup_error: Option<DownloadReason>,
     pub updated_at_ms: u64,
 }
 impl DownloadTarget {
+    /// Returns the v1 IPC representation without internal cleanup-recovery fields.
+    #[must_use]
+    pub fn for_v1_ipc(&self) -> Self {
+        let mut public = self.clone();
+        public.cleanup_origin = None;
+        public.cleanup_cancelled = None;
+        public.cleanup_error = None;
+        public
+    }
+
+    pub(super) fn cleaned_phase(&self) -> DownloadPhase {
+        if self.committed {
+            DownloadPhase::Succeeded
+        } else {
+            match self.cleanup_origin {
+                Some(CleanupPriorPhase::Failed) => DownloadPhase::Failed,
+                Some(CleanupPriorPhase::Cancelled) => DownloadPhase::Cancelled,
+                Some(CleanupPriorPhase::Unknown) => DownloadPhase::Unknown,
+                None => match self.cleanup_cancelled {
+                    Some(true) => DownloadPhase::Cancelled,
+                    // Legacy records with `None` or ambiguous `Some(false)` lack independent
+                    // evidence distinguishing `Failed` from `Unknown`; preserve uncertainty.
+                    Some(false) | None => DownloadPhase::Unknown,
+                },
+            }
+        }
+    }
+
     #[must_use]
     pub fn can_resume(&self) -> bool {
         self.phase == DownloadPhase::Unknown
@@ -277,6 +314,9 @@ impl DownloadTarget {
             adopted: false,
             temporary_cleaned: false,
             reason: None,
+            cleanup_origin: None,
+            cleanup_cancelled: None,
+            cleanup_error: None,
             updated_at_ms: snapshot.created_at_ms,
         }
     }
@@ -341,6 +381,13 @@ impl DownloadTarget {
                     || self.content.is_none_or(|value| self.bytes != value.size))
             || self.committed && !self.verified
             || self.adopted && !self.committed
+            || self.cleanup_origin.is_some()
+                && (self.phase != DownloadPhase::CleanupRequired || self.committed)
+            || self.cleanup_cancelled.is_some()
+                && (self.phase != DownloadPhase::CleanupRequired
+                    || self.committed
+                    || self.cleanup_origin.is_some())
+            || self.cleanup_error.is_some() && self.phase != DownloadPhase::CleanupRequired
             || self.temporary_cleaned && !self.temporary_owned
             || self.phase == DownloadPhase::Succeeded
                 && (!self.committed || !self.temporary_cleaned)
@@ -415,6 +462,27 @@ impl DownloadTarget {
             || self.verified && !next.verified
             || self.committed && !next.committed
             || self.adopted && !next.adopted
+            || next.phase == DownloadPhase::CleanupRequired
+                && if self.phase == DownloadPhase::CleanupRequired {
+                    next.cleanup_origin != self.cleanup_origin
+                        || next.cleanup_cancelled != self.cleanup_cancelled
+                } else {
+                    next.cleanup_cancelled.is_some()
+                        || next.cleanup_origin
+                            != if self.committed {
+                                None
+                            } else {
+                                match self.phase {
+                                    DownloadPhase::Failed => Some(CleanupPriorPhase::Failed),
+                                    DownloadPhase::Cancelled => Some(CleanupPriorPhase::Cancelled),
+                                    DownloadPhase::Unknown => Some(CleanupPriorPhase::Unknown),
+                                    _ => None,
+                                }
+                            }
+                }
+            || next.phase == DownloadPhase::CleanupRequired
+                && self.phase != DownloadPhase::CleanupRequired
+                && next.cleanup_error.is_some()
             || self.temporary_cleaned && !next.temporary_cleaned
             || self.content.is_none()
                 && next.content.is_some()
@@ -438,7 +506,13 @@ impl DownloadTarget {
             || !self.temporary_cleaned
                 && next.temporary_cleaned
                 && !(self.phase == DownloadPhase::CleanupRequired
-                    && matches!(next.phase, DownloadPhase::Succeeded | DownloadPhase::Failed))
+                    && matches!(
+                        next.phase,
+                        DownloadPhase::Succeeded
+                            | DownloadPhase::Failed
+                            | DownloadPhase::Unknown
+                            | DownloadPhase::Cancelled
+                    ))
         {
             return Err(TaskError::Transition);
         }
@@ -474,23 +548,28 @@ impl DownloadTarget {
                 next.phase,
                 DownloadPhase::CleanupRequired | DownloadPhase::Succeeded
             ),
-            DownloadPhase::CleanupRequired => matches!(
-                next.phase,
-                DownloadPhase::CleanupRequired | DownloadPhase::Succeeded | DownloadPhase::Failed
-            ),
+            DownloadPhase::CleanupRequired => {
+                next.phase == DownloadPhase::CleanupRequired
+                    || next.temporary_cleaned && next.phase == self.cleaned_phase()
+            }
             DownloadPhase::Unknown => {
                 next.phase == DownloadPhase::Unknown
                     || next.phase == DownloadPhase::Writing
                         && self.temporary_owned
+                        && !self.temporary_cleaned
                         && !self.verified
                         && !self.committed
                         && self.intent != DownloadIntent::Publish
                     || next.phase == DownloadPhase::Committed
+                        && self.temporary_owned
+                        && !self.temporary_cleaned
                         && self.verified
+                        && !self.committed
                         && self.intent == DownloadIntent::Publish
                         && next.adopted
                     || next.phase == DownloadPhase::CleanupRequired
                         && self.temporary_owned
+                        && !self.temporary_cleaned
                         && self.intent != DownloadIntent::Publish
             }
             DownloadPhase::Failed | DownloadPhase::Cancelled => {
