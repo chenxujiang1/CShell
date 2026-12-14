@@ -1,4 +1,4 @@
-name: macOS resource recheck (Apple Silicon)
+name: macOS resource recheck (Intel)
 
 on:
   push:
@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: macos-resource-apple-${{ github.ref }}
+  group: macos-resource-intel-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -71,11 +71,11 @@ jobs:
       fail-fast: false
       matrix:
         os:
-          - macos-15
+          - macos-15-intel
     runs-on: ${{ matrix.os }}
-    # Windows and both Mac architectures need room for cold optimized builds.
+    # Allow for cold optimized builds on both Mac architectures, especially Intel.
     # Individual probe timeouts and resource/performance budgets stay enforced.
-    timeout-minutes: ${{ (matrix.os == 'windows-latest' || startsWith(matrix.os, 'macos-')) && 60 || 30 }}
+    timeout-minutes: ${{ matrix.os == 'macos-15-intel' && 120 || matrix.os == 'ubuntu-latest' && 30 || 60 }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.97.1
