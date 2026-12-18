@@ -140,6 +140,43 @@ impl SyncInputRisk {
     pub const fn requires_confirmation(self) -> bool {
         self.multiline || self.control_characters || self.destructive_command
     }
+
+    #[must_use]
+    pub fn inspect_text(text: &str) -> Self {
+        let lower = Zeroizing::new(text.to_ascii_lowercase());
+        let destructive_command = lower
+            .split(|c: char| c.is_whitespace() || ";|&()".contains(c))
+            .any(|word| {
+                matches!(
+                    word,
+                    "rm" | "mkfs"
+                        | "dd"
+                        | "shutdown"
+                        | "reboot"
+                        | "poweroff"
+                        | "format"
+                        | "del"
+                        | "rd"
+                        | "remove-item"
+                        | "invoke-expression"
+                ) || word.starts_with("mkfs.")
+            });
+        Self {
+            multiline: text.contains(['\n', '\r']),
+            control_characters: text.chars().any(|c| {
+                c.is_control()
+                    || matches!(
+                        c,
+                        '\u{061c}'
+                            | '\u{200b}'..='\u{200f}'
+                            | '\u{2028}'..='\u{202e}'
+                            | '\u{2066}'..='\u{2069}'
+                            | '\u{feff}'
+                    )
+            }),
+            destructive_command,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -738,24 +775,6 @@ fn inspect_action(
     if text.is_empty() || text.len() > MAX_SYNC_INPUT_BYTES {
         return Err(SyncInputError::InvalidAction);
     }
-    let lower = Zeroizing::new(text.to_ascii_lowercase());
-    let destructive_command = lower
-        .split(|c: char| c.is_whitespace() || ";|&()".contains(c))
-        .any(|word| {
-            matches!(
-                word,
-                "rm" | "mkfs"
-                    | "dd"
-                    | "shutdown"
-                    | "reboot"
-                    | "poweroff"
-                    | "format"
-                    | "del"
-                    | "rd"
-                    | "remove-item"
-                    | "invoke-expression"
-            ) || word.starts_with("mkfs.")
-        });
     Ok((
         kind,
         text.len()
@@ -766,16 +785,10 @@ fn inspect_action(
                     ..
                 }
             )),
-        SyncInputRisk {
-            multiline: text.contains(['\n', '\r']),
-            // append_enter is an explicit send option, not hidden text content.
-            // Embedded controls, multiline bodies and destructive commands still
-            // require Confirmed approval in dispatch/dispatch_current.
-            control_characters: text.chars().any(|c|c.is_control() || matches!(c,
-                '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}'
-            )),
-            destructive_command,
-        },
+        // append_enter is an explicit send option, not hidden text content.
+        // Embedded controls, multiline bodies and destructive commands still
+        // require Confirmed approval in dispatch/dispatch_current.
+        SyncInputRisk::inspect_text(text),
     ))
 }
 

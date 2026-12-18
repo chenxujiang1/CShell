@@ -50,6 +50,7 @@ pub(crate) struct Transfer {
     pub status: Option<ZmodemTransfer>,
     candidate: Vec<u8>,
     candidate_since: Option<Instant>,
+    pending_terminal: Vec<u8>,
     incoming: Vec<u8>,
     protocol: Option<Protocol>,
     outgoing: Vec<u8>,
@@ -87,13 +88,37 @@ impl Transfer {
     pub fn buffered_bytes(&self) -> usize {
         self.incoming.len()
     }
+    pub fn has_pending_terminal(&self) -> bool {
+        !self.pending_terminal.is_empty()
+    }
+    /// Stages any completed transfer tail or timed-out candidate bytes into the
+    /// ordered terminal queue without submitting directly to the parser.
+    pub fn stage_terminal_output(&mut self) -> bool {
+        let tail = self.terminal_tail();
+        if !tail.is_empty() {
+            self.pending_terminal.extend_from_slice(&tail);
+        }
+        let candidate = self.flush_candidate();
+        if !candidate.is_empty() {
+            self.pending_terminal.extend_from_slice(&candidate);
+        }
+        !self.pending_terminal.is_empty()
+    }
+    /// Drains all staged ordinary terminal bytes in strict arrival order.
+    pub fn take_terminal_output(&mut self) -> Vec<u8> {
+        let tail = self.terminal_tail();
+        if !tail.is_empty() {
+            self.pending_terminal.extend_from_slice(&tail);
+        }
+        std::mem::take(&mut self.pending_terminal)
+    }
 
     /// Returns only ordinary terminal bytes. Verify the complete hex header,
     /// including CRC, before recognizing a remote transfer request.
     pub fn incoming(&mut self, data: &[u8]) -> Vec<u8> {
-        // Flush the previous frame's trailer before examining the next frame.
-        // OO may arrive in a later SSH packet than the ZFIN line ending.
-        let mut terminal = self.terminal_tail();
+        // Emit any previously staged terminal output before examining new SSH
+        // bytes so terminal rendering and journaling stay strictly ordered.
+        let mut terminal = self.take_terminal_output();
         let data = self.strip_receive_trailer(data);
         if self.busy() {
             if self.incoming.len().saturating_add(data.len()) > 1024 * 1024 {
@@ -102,7 +127,7 @@ impl Transfer {
                 self.incoming.extend_from_slice(data);
                 self.last_activity = Some(Instant::now());
             }
-            return Vec::new();
+            return terminal;
         }
         for (offset, &byte) in data.iter().enumerate() {
             self.candidate.push(byte);
@@ -429,14 +454,41 @@ impl Transfer {
         self.receive_trailer = Some((started, count));
         &data[consumed..]
     }
-    pub fn disconnected(&mut self) {
+    pub fn disconnected(&mut self) -> Vec<u8> {
+        let mut tail = self.take_terminal_output();
         if self.busy() {
             self.stop(5, "SSH 已断开，传输停止；请重新发起传输");
+        } else {
+            tail.extend(std::mem::take(&mut self.candidate));
+            self.candidate_since = None;
         }
         self.outgoing.clear();
         self.candidate.clear();
+        self.candidate_since = None;
         self.incoming.clear();
         self.receive_trailer = None;
+        tail
+    }
+    #[cfg(test)]
+    pub(crate) fn expire_candidate_for_test(&mut self) {
+        self.candidate_since = Some(Instant::now() - Duration::from_secs(5));
+    }
+    #[cfg(test)]
+    pub(crate) fn seed_completed_tail_for_test(&mut self, tail: &[u8]) {
+        self.status = Some(ZmodemTransfer {
+            transfer_id: 99,
+            direction: 2,
+            state: 3,
+            detail: "传输完成，共 1 个文件".into(),
+            files_completed: 1,
+            ..Default::default()
+        });
+        self.receive_trailer = Some((Instant::now(), 0));
+        self.incoming = tail.to_vec();
+    }
+    #[cfg(test)]
+    pub(crate) fn drain_incoming_for_test(&mut self) {
+        self.incoming.clear();
     }
     fn fail(&mut self, message: &str) {
         self.stop(5, message);

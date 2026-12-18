@@ -476,7 +476,7 @@ pub async fn restore_backup(database: &Path, backup: &Path) -> Result<(), Storag
         return Err(StorageError::InvalidPath);
     }
     let database_name = database.to_str().ok_or(StorageError::InvalidPath)?;
-    for suffix in ["-wal", "-shm"] {
+    for suffix in ["-journal", "-wal", "-shm"] {
         if tokio::fs::try_exists(format!("{database_name}{suffix}")).await? {
             return Err(StorageError::LiveJournal);
         }

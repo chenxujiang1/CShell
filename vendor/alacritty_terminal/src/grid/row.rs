@@ -340,17 +340,17 @@ impl<T> IndexMut<RangeToInclusive<Column>> for Row<T> {
     }
 }
 
-impl Row<crate::term::cell::Cell> {
+impl<T: super::GridCell> Row<T> {
     pub fn retained_memory_bytes(&self) -> usize {
         let mut extra = self.extra_cost.load(Ordering::Relaxed);
         if extra == usize::MAX {
             extra = self
                 .inner
                 .iter()
-                .map(crate::term::cell::Cell::extra_memory_bytes)
+                .map(super::GridCell::extra_memory_bytes)
                 .sum();
             self.extra_cost.store(extra, Ordering::Relaxed);
         }
-        self.inner.capacity() * std::mem::size_of::<crate::term::cell::Cell>() + extra
+        self.inner.capacity() * std::mem::size_of::<T>() + extra
     }
 }

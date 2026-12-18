@@ -108,6 +108,44 @@ impl DesktopWorkspace {
             .find(|w| w.id == self.window_id)
             .map_or(self.document.windows[0].focused_group, |w| w.focused_group)
     }
+    pub fn focus_group(&mut self, group_id: TabGroupId) -> bool {
+        if !Self::groups_in(&self.document, self.window_id).contains(&group_id) {
+            return false;
+        }
+        if let Some(window) = self
+            .document
+            .windows
+            .iter_mut()
+            .find(|w| w.id == self.window_id)
+        {
+            window.focused_group = group_id;
+            true
+        } else {
+            false
+        }
+    }
+    pub fn group_of_tab(&self, tab: TabId) -> Option<TabGroupId> {
+        let group = self
+            .document
+            .tab_groups
+            .iter()
+            .find(|g| g.tabs.contains(&tab))?
+            .id;
+        Self::groups_in(&self.document, self.window_id)
+            .contains(&group)
+            .then_some(group)
+    }
+    pub fn tabs_in_group(&self, group_id: Option<TabGroupId>) -> Vec<TabId> {
+        let target = group_id.unwrap_or_else(|| self.focused_group());
+        if !Self::groups_in(&self.document, self.window_id).contains(&target) {
+            return Vec::new();
+        }
+        self.document
+            .tab_groups
+            .iter()
+            .find(|g| g.id == target)
+            .map_or_else(Vec::new, |g| g.tabs.clone())
+    }
     pub fn visible_tabs(&self) -> Vec<TabId> {
         let groups = Self::groups_in(&self.document, self.window_id);
         self.document
@@ -230,6 +268,21 @@ impl DesktopWorkspace {
         true
     }
     pub fn add(&mut self, profile_id: Option<ProfileId>, title: String) -> Option<TabId> {
+        self.add_binding(profile_id, None, title)
+    }
+    pub fn add_local_shell(
+        &mut self,
+        local_program: Option<String>,
+        title: String,
+    ) -> Option<TabId> {
+        self.add_binding(None, local_program, title)
+    }
+    fn add_binding(
+        &mut self,
+        profile_id: Option<ProfileId>,
+        local_program: Option<String>,
+        title: String,
+    ) -> Option<TabId> {
         if self.document.bindings.len() >= cshell_application::MAX_WORKSPACE_TABS {
             return None;
         }
@@ -238,6 +291,7 @@ impl DesktopWorkspace {
             tab_id: id,
             profile_id,
             title,
+            local_program,
         });
         let focused = self.focused_group();
         self.document
@@ -261,6 +315,7 @@ impl DesktopWorkspace {
         }
         let binding = self.document.bindings.iter().find(|b| b.tab_id == source)?;
         let profile_id = binding.profile_id;
+        let local_program = binding.local_program.clone();
         let title = binding.title.clone();
         let group = self
             .document
@@ -275,6 +330,7 @@ impl DesktopWorkspace {
             tab_id: id,
             profile_id,
             title,
+            local_program,
         });
         self.select(id);
         Some(id)
@@ -297,6 +353,9 @@ impl DesktopWorkspace {
         self.sessions.insert(id, session);
         if let Some(binding) = self.document.bindings.iter_mut().find(|b| b.tab_id == id) {
             binding.profile_id = profile;
+            if profile.is_some() {
+                binding.local_program = None;
+            }
             binding.title = title;
         }
         self.select(id);
@@ -745,6 +804,81 @@ mod tests {
         assert_eq!(restored.active(), Some(first));
         workspace.remove(first);
         assert_eq!(workspace.active(), Some(second));
+        assert!(cshell_application::validate_workspace(&workspace.document).is_ok());
+    }
+
+    #[test]
+    fn local_shell_binding_persists_across_clone_restore_and_clears_if_profile_observed() {
+        let mut workspace = DesktopWorkspace::default();
+        let program = "C:\\Windows\\System32\\cmd.exe".to_owned();
+        let tab = workspace
+            .add_local_shell(Some(program.clone()), "Command Prompt".into())
+            .unwrap_or_else(|| panic!("local shell tab"));
+        let session = SessionId::new();
+        workspace.pending_launch = Some(tab);
+        assert_eq!(
+            workspace.observe(session, None, "Command Prompt".into()),
+            Some(tab)
+        );
+        assert_eq!(
+            workspace
+                .document
+                .bindings
+                .iter()
+                .find(|b| b.tab_id == tab)
+                .and_then(|b| b.local_program.as_deref()),
+            Some(program.as_str())
+        );
+
+        let cloned = workspace
+            .clone_session_tab(tab)
+            .unwrap_or_else(|| panic!("cloned local shell tab"));
+        assert_eq!(
+            workspace
+                .document
+                .bindings
+                .iter()
+                .find(|b| b.tab_id == cloned)
+                .and_then(|b| b.local_program.as_deref()),
+            Some(program.as_str())
+        );
+
+        let restored =
+            DesktopWorkspace::restore(workspace.document.clone()).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            restored
+                .document
+                .bindings
+                .iter()
+                .find(|b| b.tab_id == tab)
+                .and_then(|b| b.local_program.as_deref()),
+            Some(program.as_str())
+        );
+        assert_eq!(
+            restored
+                .document
+                .bindings
+                .iter()
+                .find(|b| b.tab_id == cloned)
+                .and_then(|b| b.local_program.as_deref()),
+            Some(program.as_str())
+        );
+
+        // If a saved profile ever binds into a tab, local_program must be cleared to maintain exclusivity.
+        let profile = ProfileId::new();
+        workspace.pending_launch = Some(cloned);
+        assert_eq!(
+            workspace.observe(SessionId::new(), Some(profile), "Saved Profile".into()),
+            Some(cloned)
+        );
+        let binding = workspace
+            .document
+            .bindings
+            .iter()
+            .find(|b| b.tab_id == cloned)
+            .unwrap_or_else(|| panic!("binding"));
+        assert_eq!(binding.profile_id, Some(profile));
+        assert_eq!(binding.local_program, None);
         assert!(cshell_application::validate_workspace(&workspace.document).is_ok());
     }
 }

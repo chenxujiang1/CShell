@@ -81,6 +81,8 @@ jobs:
             test -x "$app/Contents/MacOS/$executable"
           done
           test -s "$destination/README-first-run.txt"
+          test -s "$app/Contents/Resources/README-first-run.txt"
+          plutil -lint "$app/Contents/Info.plist"
           codesign --verify --deep --strict --verbose=2 "$app"
           python3 -B .github/scripts/trial_metadata.py verify --platform macos-${{ matrix.architecture }} --binary-directory "$app/Contents/MacOS" --metadata "$destination/build-info.json" --require-clean
           export CSHELL_DATA_DIR="$RUNNER_TEMP/cshell-macos-trial-data"

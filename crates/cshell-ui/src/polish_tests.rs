@@ -48,6 +48,7 @@ fn environment_identity_and_twenty_tabs_fit_split_panes_at_high_dpi() {
                     tab_id: tab,
                     profile_id: Some(profile),
                     title: format!("Linux 中文主机 / long-session-{index}"),
+                    local_program: None,
                 });
                 doc.tab_groups[group].tabs.push(tab);
                 if index % 10 == 0 {
@@ -146,6 +147,7 @@ fn focus_layout_preserves_menu_access_and_restores_sidebar_and_toolbar() {
         sidebar_hidden: true,
         toolbar_hidden: true,
         sidebar_width: Some(160.0),
+        preferred_local_shell: None,
     };
     focus.apply(&mut model);
     let mut out = ctx.run_ui(Default::default(), |ui| {

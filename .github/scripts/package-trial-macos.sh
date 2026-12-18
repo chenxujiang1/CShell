@@ -44,16 +44,37 @@ version=$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["software_
 build_number=$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["build_number"])' "$version_info")
 python3 -B "$metadata_tool" check-binaries --repository "$repository" --platform "macos-$2" --binary-directory "$binary_directory" --source-names
 output_directory="$repository/artifacts/ui-refresh-20261015/bin"
-app="$output_directory/macos-$2/CShell.app"
-mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/Licenses"
-install -m 644 "$repository/apps/desktop/assets/icons/cshell.icns" "$app/Contents/Resources/cshell.icns"
-install -m 644 "$repository/apps/desktop/assets/fonts/OFL.txt" "$app/Contents/Resources/Licenses/NotoSansSC-OFL.txt"
-install -m 644 "$repository/LICENSE-MIT" "$app/Contents/Resources/Licenses/LICENSE-MIT"
-install -m 644 "$repository/LICENSE-APACHE" "$app/Contents/Resources/Licenses/LICENSE-APACHE"
-install -m 755 "$binary_directory/cshell-gui" "$app/Contents/MacOS/CShell"
-install -m 755 "$binary_directory/cshelld" "$app/Contents/MacOS/cshelld"
-install -m 755 "$binary_directory/cshell-script-worker" "$app/Contents/MacOS/cshell-script-worker"
-python3 - "$app/Contents/Info.plist" "$version_info" "$commit" "$source_dirty" <<'PY'
+platform_directory="$output_directory/macos-$2"
+archive_name="CShell-trial-macos-$2.zip"
+archive="$output_directory/$archive_name"
+mkdir -p "$platform_directory"
+[[ $(cd -- "$platform_directory" && pwd -P) == "$platform_directory" ]] || {
+    echo 'Refusing a redirected trial output directory.' >&2
+    exit 1
+}
+staging_directory=$(mktemp -d "$platform_directory/.CShell.app.staging.XXXXXX")
+published=false
+cleanup() {
+    if [[ $published != true && -d "$staging_directory/previous" ]]; then
+        echo "Incomplete rollback. Preserving recovery files in $staging_directory" >&2
+        return
+    fi
+    rm -rf "$staging_directory"
+}
+trap cleanup EXIT
+staged_app="$staging_directory/CShell.app"
+staged_metadata_path="$staging_directory/build-info.json"
+staged_archive="$staging_directory/$archive_name"
+staged_sha256="$staging_directory/$archive_name.sha256"
+mkdir -p "$staged_app/Contents/MacOS" "$staged_app/Contents/Resources/Licenses"
+install -m 644 "$repository/apps/desktop/assets/icons/cshell.icns" "$staged_app/Contents/Resources/cshell.icns"
+install -m 644 "$repository/apps/desktop/assets/fonts/OFL.txt" "$staged_app/Contents/Resources/Licenses/NotoSansSC-OFL.txt"
+install -m 644 "$repository/LICENSE-MIT" "$staged_app/Contents/Resources/Licenses/LICENSE-MIT"
+install -m 644 "$repository/LICENSE-APACHE" "$staged_app/Contents/Resources/Licenses/LICENSE-APACHE"
+install -m 755 "$binary_directory/cshell-gui" "$staged_app/Contents/MacOS/CShell"
+install -m 755 "$binary_directory/cshelld" "$staged_app/Contents/MacOS/cshelld"
+install -m 755 "$binary_directory/cshell-script-worker" "$staged_app/Contents/MacOS/cshell-script-worker"
+python3 - "$staged_app/Contents/Info.plist" "$version_info" "$commit" "$source_dirty" <<'PY'
 import json, plistlib, sys
 version = json.loads(sys.argv[2])
 with open(sys.argv[1], "wb") as output:
@@ -73,8 +94,8 @@ with open(sys.argv[1], "wb") as output:
         "NSHighResolutionCapable": True,
     }, output)
 PY
-plutil -lint "$app/Contents/Info.plist"
-cat > "$app/Contents/Resources/README-first-run.txt" <<EOF
+plutil -lint "$staged_app/Contents/Info.plist"
+cat > "$staged_app/Contents/Resources/README-first-run.txt" <<EOF
 CShell — macOS $2
 软件版本：$version
 构建编号：$build_number
@@ -98,6 +119,7 @@ CShell — macOS $2
 - 原连接失效、清单过期或发布结果不确定时，先核对远端后重新选择上传；ZMODEM 不提供直接重试。
 - 服务器重装或主机密钥变化时，展示旧、新指纹；核实后可“确认更新并连接”。取消保留原信任记录。
 - 修复粘贴命令时反色高亮文字不可见或只显示一部分的问题。
+- 支持向本地终端拖放文件并按目标 Shell 语法自动转义；修复运行中偶发卡顿与本地终端下拉按钮热区过小问题。
 - 更新程序前正常退出旧版，保留原有用户数据；替换 app 不需要重新创建连接配置。
 
 日志回看与复制：
@@ -109,22 +131,26 @@ CShell — macOS $2
 EOF
 # The companion stays beside CFBundleExecutable to match start_companion_daemon.
 # Sign nested executable first, then the bundle; this is not Developer ID signing.
-codesign --force --sign - "$app/Contents/MacOS/cshelld"
-codesign --force --sign - "$app/Contents/MacOS/cshell-script-worker"
-codesign --force --sign - --identifier io.github.chenxujiang1.cshell "$app"
-codesign --verify --deep --strict --verbose=2 "$app"
-metadata_path="$output_directory/macos-$2/build-info.json"
+codesign --force --sign - "$staged_app/Contents/MacOS/cshelld"
+codesign --force --sign - "$staged_app/Contents/MacOS/cshell-script-worker"
+codesign --force --sign - --identifier io.github.chenxujiang1.cshell "$staged_app"
+codesign --verify --deep --strict --verbose=2 "$staged_app"
 clean_arguments=()
 if [[ ${GITHUB_ACTIONS:-} == true ]]; then clean_arguments+=(--require-clean); fi
-python3 -B "$metadata_tool" create --repository "$repository" --platform "macos-$2" --binary-directory "$app/Contents/MacOS" --metadata "$metadata_path" "${clean_arguments[@]}"
-python3 -B "$metadata_tool" verify --repository "$repository" --platform "macos-$2" --binary-directory "$app/Contents/MacOS" --metadata "$metadata_path" "${clean_arguments[@]}"
-archive_name="CShell-trial-macos-$2.zip"
-archive="$output_directory/$archive_name"
-ditto -c -k --sequesterRsrc --keepParent "$app" "$archive"
+python3 -B "$metadata_tool" create --repository "$repository" --platform "macos-$2" --binary-directory "$staged_app/Contents/MacOS" --metadata "$staged_metadata_path" ${clean_arguments[@]+"${clean_arguments[@]}"}
+python3 -B "$metadata_tool" verify --repository "$repository" --platform "macos-$2" --binary-directory "$staged_app/Contents/MacOS" --metadata "$staged_metadata_path" ${clean_arguments[@]+"${clean_arguments[@]}"}
+ditto -c -k --sequesterRsrc --keepParent "$staged_app" "$staged_archive"
 # Keep the opening instructions readable before Gatekeeper permits app launch.
-zip -j "$archive" "$app/Contents/Resources/README-first-run.txt" "$metadata_path"
+zip -j "$staged_archive" "$staged_app/Contents/Resources/README-first-run.txt" "$staged_metadata_path"
 (
-    cd -- "$output_directory"
-    shasum -a 256 "$archive_name" > "$archive_name.sha256"
+    cd -- "$staging_directory"
+    shasum -a 256 "$archive_name" > "$staged_sha256"
 )
+# Only replace canonical artifacts after all staging, signing, and verification succeeded.
+if pgrep -x CShell >/dev/null || pgrep -x cshelld >/dev/null || pgrep -x cshell-script-worker >/dev/null; then
+    echo 'CShell started during packaging. Leaving the existing trial untouched.' >&2
+    exit 1
+fi
+python3 -B "$repository/.github/scripts/publish_macos_trial.py" "$staging_directory"
+published=true
 echo "Trial archive: $archive"

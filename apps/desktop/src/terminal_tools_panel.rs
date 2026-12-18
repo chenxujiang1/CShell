@@ -469,7 +469,9 @@ impl TerminalToolsPanel {
         if !self.open {
             return None;
         }
-        context.request_repaint_after(Duration::from_millis(40));
+        if self.playing || self.step || self.seek_target.is_some() {
+            context.request_repaint_after(Duration::from_millis(40));
+        }
         let view = self
             .connection
             .as_ref()

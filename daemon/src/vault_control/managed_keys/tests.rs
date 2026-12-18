@@ -27,7 +27,8 @@ fn rsa4096_size_is_accepted_while_legacy_exponent_has_a_precise_error() {
         env!("CARGO_MANIFEST_DIR"),
         "/../crates/cshell-ssh/tests/fixtures/legacy_rsa4096_e35_des3"
     ));
-    let root = tempfile::tempdir().unwrap();
+    let root =
+        cshell_ipc::PrivateTempDir::new_in(&std::env::temp_dir(), "cshell-vault-test-").unwrap();
     let source = root.path().join("id_rsa_4096");
     let controller = VaultController::new(root.path().join("library.vault"));
     controller
@@ -76,7 +77,8 @@ fn extensionless_legacy_des3_import_reports_errors_and_exports_modern_openssh() 
         env!("CARGO_MANIFEST_DIR"),
         "/../crates/cshell-ssh/tests/fixtures/legacy_rsa_des3.pub"
     ));
-    let root = tempfile::tempdir().unwrap();
+    let root =
+        cshell_ipc::PrivateTempDir::new_in(&std::env::temp_dir(), "cshell-vault-test-").unwrap();
     let input = root.path().join("测试密钥目录");
     std::fs::create_dir(&input).unwrap();
     let source = input.join("id_rsa");
@@ -138,7 +140,8 @@ fn extensionless_legacy_des3_import_reports_errors_and_exports_modern_openssh() 
 
 #[test]
 fn managed_key_library_import_export_and_encryption_survive_restart_without_clobber() {
-    let root = tempfile::tempdir().unwrap();
+    let root =
+        cshell_ipc::PrivateTempDir::new_in(&std::env::temp_dir(), "cshell-vault-test-").unwrap();
     let vault_path = root.path().join("library.vault");
     let controller = VaultController::new(vault_path.clone());
     let master = Secret::new(b"managed-key-test-master".to_vec());
@@ -257,7 +260,8 @@ fn managed_key_library_import_export_and_encryption_survive_restart_without_clob
 
 #[test]
 fn locked_or_stale_requests_cannot_create_export_or_delete_keys() {
-    let root = tempfile::tempdir().unwrap();
+    let root =
+        cshell_ipc::PrivateTempDir::new_in(&std::env::temp_dir(), "cshell-vault-test-").unwrap();
     let controller = VaultController::new(root.path().join("vault"));
     controller
         .create(&Secret::new(b"test-master-password".to_vec()), 0)

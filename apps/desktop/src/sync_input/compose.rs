@@ -9,6 +9,7 @@ use zeroize::{Zeroize, Zeroizing};
 mod compact;
 #[path = "review.rs"]
 mod review;
+pub(crate) use review::has_truncated_preview_line;
 
 /// Standalone paste uses the same bounded preview without changing command drafts.
 #[derive(Default)]
@@ -22,6 +23,11 @@ pub(crate) enum PasteReviewDecision {
     Send,
 }
 impl PasteReview {
+    pub(crate) fn reset_for_drop(&mut self, cmd_expansion: bool) {
+        self.reset();
+        self.editor.cmd_expansion = cmd_expansion;
+    }
+
     pub(crate) fn is_valid(&self) -> bool {
         self.editor
             .review_started
@@ -69,11 +75,7 @@ impl PasteReview {
             text: text.into(),
             bracketed: true,
         };
-        let risk = SyncInputRisk {
-            multiline: text.contains(['\n', '\r']),
-            control_characters: text.chars().any(char::is_control),
-            destructive_command: false,
-        };
+        let risk = SyncInputRisk::inspect_text(text);
         let Some(target) = self.target.as_ref() else {
             return PasteReviewDecision::Cancel;
         };
@@ -115,6 +117,7 @@ pub(super) struct ComposePanel {
     selection_json: Zeroizing<String>,
     persist_ack: bool,
     pub(super) risk_ack: bool,
+    cmd_expansion: bool,
     review_serial: u64,
     review_started: Option<std::time::Instant>,
     review_focus_requested: bool,
@@ -1241,7 +1244,7 @@ mod tests {
     fn command_draft_survives_focus_and_tab_switch_but_reviews_are_invalidated() {
         let directory = tempfile::tempdir().unwrap_or_else(|error| panic!("temp: {error}"));
         let audit = DesktopSyncAudit::start(
-            &cshell_ipc::RuntimePaths::prepare(directory.path().to_path_buf())
+            &cshell_ipc::RuntimePaths::prepare(directory.path().join("runtime"))
                 .unwrap_or_else(|error| panic!("runtime: {error}")),
         )
         .unwrap_or_else(|error| panic!("audit: {error}"));

@@ -152,6 +152,15 @@ impl VaultController {
     pub(crate) fn ensure_owned(&self) -> Result<(), VaultError> {
         self._ownership.as_ref().map(|_| ()).map_err(|error| *error)
     }
+    pub(crate) const fn ownership_error_message(error: VaultError) -> &'static str {
+        match error {
+            VaultError::Busy => "credential storage is owned by another daemon",
+            VaultError::Io(std::io::ErrorKind::PermissionDenied) => {
+                "credential storage directory permissions or owner check failed"
+            }
+            _ => "credential storage is unavailable",
+        }
+    }
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     pub(crate) fn observe_desktop_session(&self, observed: VaultSessionState) {
         // Desktop monitoring is diagnostic only. Unlock lasts for this program run;

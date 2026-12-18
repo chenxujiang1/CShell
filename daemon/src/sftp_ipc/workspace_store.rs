@@ -309,7 +309,8 @@ pub(super) async fn forget<T: Record>(value: T, discard: bool) -> Result<bool, &
                 retained = true;
                 continue;
             }
-            if !(name.starts_with("working-")
+            if !(name == "base.txt"
+                || name.starts_with("working-")
                 || name.starts_with("upload-") && name.ends_with(".bin"))
                 || !regular(
                     &std::fs::symlink_metadata(entry.path())

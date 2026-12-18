@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -uo pipefail
 
-log_file=".cshell-ci-${GITHUB_JOB:-job}.log"
+log_file=".cshell-ci-${GITHUB_JOB:-job}-$$.log"
+trap 'rm -f "$log_file"' EXIT
 summary_file="${GITHUB_STEP_SUMMARY:-/dev/null}"
 set +e
 "$@" 2>&1 | tee "$log_file"
@@ -19,7 +20,8 @@ if (( status != 0 )); then
     echo "\`\`\`"
   } >> "$summary_file"
 
-  node - "$log_file" <<'NODE'
+  if command -v node >/dev/null 2>&1; then
+    node - "$log_file" <<'NODE' || true
 const fs = require("fs");
 const path = process.argv[2];
 const plain = fs.readFileSync(path, "utf8")
@@ -31,6 +33,7 @@ const message = lines.join("\n")
   .replaceAll("\n", "%0A");
 console.log(`::error title=CShell CI failure::${message}`);
 NODE
+  fi
 fi
 
 exit "$status"

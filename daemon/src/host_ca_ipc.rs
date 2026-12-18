@@ -267,7 +267,7 @@ impl HostCaIpcService {
         profiles
             .vault
             .ensure_owned()
-            .map_err(|_| "credential storage is owned by another daemon")?;
+            .map_err(crate::vault_control::VaultController::ownership_error_message)?;
         let old_rules = effective_rules(&catalog);
         if let Some(record) = preview.record {
             if let Some(saved) = catalog.items.iter_mut().find(|r| r.id == id) {

@@ -241,7 +241,7 @@ impl TerminalToolsService {
                 profiles
                     .vault
                     .ensure_owned()
-                    .map_err(|_| "credential storage is owned by another daemon")?;
+                    .map_err(crate::vault_control::VaultController::ownership_error_message)?;
             }
             let index = journal(local, ssh, id)?;
             if !index.recording_enabled() {
@@ -284,7 +284,7 @@ impl TerminalToolsService {
                 access
                     .vault
                     .ensure_owned()
-                    .map_err(|_| "credential storage is owned by another daemon")?;
+                    .map_err(crate::vault_control::VaultController::ownership_error_message)?;
                 let bytes = request.document_json.clone();
                 let mut proposed =
                     tokio::task::spawn_blocking(move || decode_terminal_tools(&bytes))
@@ -306,7 +306,7 @@ impl TerminalToolsService {
                 access
                     .vault
                     .ensure_owned()
-                    .map_err(|_| "credential storage is owned by another daemon")?;
+                    .map_err(crate::vault_control::VaultController::ownership_error_message)?;
                 let id = session.ok_or("missing session scope")?;
                 let index = journal(local, ssh, id)?;
                 if !index.recording_enabled() {

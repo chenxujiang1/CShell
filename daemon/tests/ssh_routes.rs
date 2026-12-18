@@ -265,6 +265,7 @@ async fn create(service: &SessionIpcService, id: ProfileId) -> SessionCreateResp
             connection_diagnostics: false,
             source_ssh_session_id: None,
             local_launch: None,
+            local_shell_program: None,
             rows: 24,
             cols: 80,
             profile_id: Some(id.as_uuid().as_bytes().to_vec()),

@@ -328,7 +328,7 @@ impl TunnelIpcService {
                     profiles
                         .vault
                         .ensure_owned()
-                        .map_err(|_| "credential storage is owned by another daemon")?;
+                        .map_err(crate::vault_control::VaultController::ownership_error_message)?;
                     let mut locked = profiles.vault.cancellation();
                     let epoch = *locked.borrow_and_update();
                     if snapshot

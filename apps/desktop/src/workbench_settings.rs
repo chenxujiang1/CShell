@@ -47,6 +47,7 @@ mod tests {
             sidebar_hidden: true,
             sidebar_width: Some(162.0),
             toolbar_hidden: true,
+            preferred_local_shell: Some("C:\\Windows\\System32\\cmd.exe".into()),
         };
         save(&path, &layout).unwrap();
         assert_eq!(read(&path), layout);

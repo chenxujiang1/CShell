@@ -2,7 +2,9 @@ use crate::{PROTOCOL_MAJOR, PROTOCOL_MINOR};
 use prost::Message;
 use rand::RngExt;
 use std::ffi::OsString;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
+#[cfg(unix)]
+use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -59,6 +61,10 @@ impl RuntimePaths {
         if root.as_os_str().is_empty() {
             return Err(DiscoveryError::InvalidRuntimeDirectory);
         }
+        #[cfg(windows)]
+        crate::windows_security::create_private_dir_all(&root)
+            .map_err(DiscoveryError::RuntimeDirectory)?;
+        #[cfg(not(windows))]
         std::fs::create_dir_all(&root).map_err(DiscoveryError::RuntimeDirectory)?;
         reject_symlink(&root)?;
         secure_runtime_directory(&root)?;
@@ -189,12 +195,20 @@ impl SingleInstanceGuard {
     pub fn acquire(paths: &RuntimePaths) -> Result<Self, DiscoveryError> {
         let path = paths.lock_file();
         reject_symlink_if_present(&path)?;
-        let mut options = OpenOptions::new();
-        options.create(true).read(true).write(true).truncate(false);
-        configure_private_create(&mut options);
-        let mut file = options.open(&path).map_err(DiscoveryError::Lock)?;
         #[cfg(windows)]
-        crate::windows_security::secure_path(&path, false).map_err(DiscoveryError::Lock)?;
+        let mut file = {
+            let file = crate::windows_security::create_private_file(&path, false, true)
+                .map_err(DiscoveryError::Lock)?;
+            crate::windows_security::secure_path(&path, false).map_err(DiscoveryError::Lock)?;
+            file
+        };
+        #[cfg(unix)]
+        let mut file = {
+            let mut options = OpenOptions::new();
+            options.create(true).read(true).write(true).truncate(false);
+            configure_private_create(&mut options);
+            options.open(&path).map_err(DiscoveryError::Lock)?
+        };
         File::try_lock(&file).map_err(|error| {
             let error: std::io::Error = error.into();
             if error.kind() == std::io::ErrorKind::WouldBlock {
@@ -207,6 +221,28 @@ impl SingleInstanceGuard {
         writeln!(file, "{}", std::process::id()).map_err(DiscoveryError::Lock)?;
         file.sync_data().map_err(DiscoveryError::Lock)?;
         Ok(Self { _file: file })
+    }
+}
+
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _result = std::fs::remove_file(path);
+        }
     }
 }
 
@@ -224,25 +260,31 @@ impl DiscoveryPublication {
             ".daemon.discovery.{}.tmp",
             encode_hex(&record.daemon_instance_id)
         ));
-        let mut options = OpenOptions::new();
-        options.create_new(true).write(true);
-        configure_private_create(&mut options);
         let encoded = Zeroizing::new(record.stored().encode_to_vec());
-        let mut file = options.open(&temporary).map_err(DiscoveryError::Publish)?;
         #[cfg(windows)]
-        crate::windows_security::secure_path(&temporary, false).map_err(DiscoveryError::Publish)?;
+        let mut file = crate::windows_security::create_private_file(&temporary, true, false)
+            .map_err(DiscoveryError::Publish)?;
+        #[cfg(unix)]
+        let mut file = {
+            let mut options = OpenOptions::new();
+            options.create_new(true).write(true);
+            configure_private_create(&mut options);
+            options.open(&temporary).map_err(DiscoveryError::Publish)?
+        };
+        let mut cleanup = TempFileGuard::new(temporary.clone());
+        #[cfg(windows)]
+        if let Err(error) = crate::windows_security::secure_path(&temporary, false) {
+            drop(file);
+            return Err(DiscoveryError::Publish(error));
+        }
         let write_result = file
             .write_all(&encoded)
             .and_then(|()| file.sync_all())
             .map_err(DiscoveryError::Publish);
-        if let Err(error) = write_result {
-            let _result = std::fs::remove_file(&temporary);
-            return Err(error);
-        }
-        if path.exists() {
-            std::fs::remove_file(&path).map_err(DiscoveryError::Publish)?;
-        }
-        std::fs::rename(&temporary, &path).map_err(DiscoveryError::Publish)?;
+        drop(file);
+        write_result?;
+        replace_file_atomic(&temporary, &path).map_err(DiscoveryError::Publish)?;
+        cleanup.disarm();
         validate_private_file(&path)?;
         Ok(Self {
             path,
@@ -431,8 +473,15 @@ fn configure_private_create(options: &mut OpenOptions) {
     options.mode(0o600);
 }
 
+#[cfg(unix)]
+fn replace_file_atomic(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::rename(from, to)
+}
+
 #[cfg(windows)]
-fn configure_private_create(_options: &mut OpenOptions) {}
+fn replace_file_atomic(from: &Path, to: &Path) -> std::io::Result<()> {
+    crate::windows_security::replace_file_atomic(from, to)
+}
 
 #[cfg(unix)]
 fn validate_private_file(path: &Path) -> Result<(), DiscoveryError> {
@@ -506,6 +555,22 @@ fn encode_hex(bytes: &[u8]) -> String {
         encoded.push(char::from(HEX[usize::from(byte & 0x0f)]));
     }
     encoded
+}
+
+/// Decode a fixed-size endpoint identifier or token from ASCII hexadecimal.
+pub fn decode_fixed_hex<const N: usize>(value: &str) -> Option<[u8; N]> {
+    let (pairs, rest) = value.as_bytes().as_chunks::<2>();
+    if pairs.len() != N || !rest.is_empty() {
+        return None;
+    }
+
+    let mut decoded = [0; N];
+    for (byte, &[high, low]) in decoded.iter_mut().zip(pairs) {
+        let high = char::from(high).to_digit(16)? as u8;
+        let low = char::from(low).to_digit(16)? as u8;
+        *byte = (high << 4) | low;
+    }
+    Some(decoded)
 }
 
 #[cfg(test)]
@@ -599,5 +664,64 @@ mod tests {
             Err(DiscoveryError::InsecurePermissions(_))
         ));
         drop(publication);
+    }
+
+    #[test]
+    fn publish_replaces_existing_record_atomically_and_preserves_old_on_failure() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::prepare(directory.path().join("runtime")).unwrap();
+        let first = DiscoveryRecord::generate(&paths);
+        let first_publication = DiscoveryPublication::publish(&paths, &first).unwrap();
+        assert_eq!(DiscoveryRecord::load(&paths).unwrap(), first);
+
+        // Replacing an existing record atomically succeeds without losing continuity.
+        let second = DiscoveryRecord::generate(&paths);
+        let second_publication = DiscoveryPublication::publish(&paths, &second).unwrap();
+        assert_eq!(DiscoveryRecord::load(&paths).unwrap(), second);
+        drop(first_publication);
+        assert_eq!(DiscoveryRecord::load(&paths).unwrap(), second);
+
+        // Verify a failed replacement preserves the existing record AND cleans up the temp file.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let _hold = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1) // FILE_SHARE_READ only: blocks MoveFileExW replace while allowing read
+                .open(paths.discovery_file())
+                .unwrap();
+            let third = DiscoveryRecord::generate(&paths);
+            assert!(matches!(
+                DiscoveryPublication::publish(&paths, &third),
+                Err(DiscoveryError::Publish(_))
+            ));
+            let tmp_name = format!(
+                ".daemon.discovery.{}.tmp",
+                super::encode_hex(&third.daemon_instance_id)
+            );
+            assert!(!paths.root().join(tmp_name).exists());
+            assert_eq!(DiscoveryRecord::load(&paths).unwrap(), second);
+        }
+
+        #[cfg(unix)]
+        {
+            // Replacing onto a directory target forces `rename()` itself to fail with EISDIR
+            // without deleting the existing target, verifying TempFileGuard cleans up `.tmp`.
+            let blocked_dir = tempfile::tempdir().unwrap();
+            let blocked_paths = RuntimePaths::prepare(blocked_dir.path().join("runtime")).unwrap();
+            std::fs::create_dir(blocked_paths.discovery_file()).unwrap();
+            let third = DiscoveryRecord::generate(&blocked_paths);
+            assert!(matches!(
+                DiscoveryPublication::publish(&blocked_paths, &third),
+                Err(DiscoveryError::Publish(_))
+            ));
+            let tmp_name = format!(
+                ".daemon.discovery.{}.tmp",
+                super::encode_hex(&third.daemon_instance_id)
+            );
+            assert!(!blocked_paths.root().join(tmp_name).exists());
+            assert!(blocked_paths.discovery_file().is_dir());
+        }
+        drop(second_publication);
     }
 }

@@ -46,6 +46,7 @@ fn check() -> Result<(), String> {
             "--workspace",
             "--all-targets",
             "--all-features",
+            "--locked",
             "--",
             "-D",
             "warnings",
@@ -53,9 +54,18 @@ fn check() -> Result<(), String> {
     )?;
     run(
         "cargo",
-        &["test", "--workspace", "--all-targets", "--all-features"],
+        &[
+            "test",
+            "--workspace",
+            "--all-targets",
+            "--all-features",
+            "--locked",
+        ],
     )?;
-    run("cargo", &["test", "--workspace", "--doc", "--all-features"])?;
+    run(
+        "cargo",
+        &["test", "--workspace", "--doc", "--all-features", "--locked"],
+    )?;
     run("cargo", &["deny", "check"])?;
     Ok(())
 }
@@ -65,6 +75,7 @@ fn phase0_bench() -> Result<(), String> {
         "cargo",
         &[
             "bench",
+            "--locked",
             "--package",
             "cshell-output-store",
             "--bench",
@@ -75,6 +86,7 @@ fn phase0_bench() -> Result<(), String> {
         "cargo",
         &[
             "bench",
+            "--locked",
             "--package",
             "cshell-render",
             "--bench",
@@ -85,6 +97,7 @@ fn phase0_bench() -> Result<(), String> {
         "cargo",
         &[
             "bench",
+            "--locked",
             "--package",
             "cshell-render",
             "--bench",
@@ -115,6 +128,7 @@ fn pipeline_bench() -> Result<(), String> {
         "cargo",
         &[
             "bench",
+            "--locked",
             "--package",
             "cshelld",
             "--bench",
@@ -131,7 +145,14 @@ fn pipeline_bench() -> Result<(), String> {
 fn ipc_fanout_bench() -> Result<(), String> {
     run_with_env(
         "cargo",
-        &["bench", "--package", "cshelld", "--bench", "ipc_fanout"],
+        &[
+            "bench",
+            "--locked",
+            "--package",
+            "cshelld",
+            "--bench",
+            "ipc_fanout",
+        ],
         &[
             ("CSHELL_IPC_FANOUT_CLIENTS", "100"),
             ("CSHELL_IPC_FANOUT_SECONDS", "60"),
@@ -145,6 +166,7 @@ fn atlas_pressure_bench() -> Result<(), String> {
         "cargo",
         &[
             "bench",
+            "--locked",
             "--package",
             "cshell-render",
             "--bench",
@@ -160,7 +182,14 @@ fn atlas_pressure_bench() -> Result<(), String> {
 fn echo_latency_bench() -> Result<(), String> {
     run_with_env(
         "cargo",
-        &["bench", "--package", "cshelld", "--bench", "echo_latency"],
+        &[
+            "bench",
+            "--locked",
+            "--package",
+            "cshelld",
+            "--bench",
+            "echo_latency",
+        ],
         &[
             ("CSHELL_ECHO_SAMPLES", "200"),
             ("CSHELL_ECHO_WARMUP", "10"),
@@ -175,7 +204,14 @@ fn native_ci_bench() -> Result<(), String> {
     echo_latency_bench()?;
     run_with_env(
         "cargo",
-        &["bench", "--package", "cshelld", "--bench", "ipc_fanout"],
+        &[
+            "bench",
+            "--locked",
+            "--package",
+            "cshelld",
+            "--bench",
+            "ipc_fanout",
+        ],
         &[
             ("CSHELL_IPC_FANOUT_CLIENTS", "100"),
             ("CSHELL_IPC_FANOUT_SECONDS", "15"),
@@ -187,6 +223,7 @@ fn native_ci_bench() -> Result<(), String> {
         "cargo",
         &[
             "bench",
+            "--locked",
             "--package",
             "cshell-output-store",
             "--bench",
@@ -216,6 +253,7 @@ fn journal_capacity_bench() -> Result<(), String> {
         "cargo",
         &[
             "bench",
+            "--locked",
             "--package",
             "cshell-output-store",
             "--bench",
@@ -230,6 +268,7 @@ fn journal_crash_matrix() -> Result<(), String> {
         "cargo",
         &[
             "test",
+            "--locked",
             "--package",
             "cshell-output-store",
             "forced_process_termination_recovers_committed_journal_matrix",
@@ -244,6 +283,7 @@ fn terminal_corpus() -> Result<(), String> {
         "cargo",
         &[
             "test",
+            "--locked",
             "--package",
             "cshell-terminal",
             "--test",
@@ -256,14 +296,28 @@ fn terminal_corpus() -> Result<(), String> {
 fn visual_corpus() -> Result<(), String> {
     run(
         "cargo",
-        &["run", "--package", "cshell-gui", "--", "--visual-corpus"],
+        &[
+            "run",
+            "--locked",
+            "--package",
+            "cshell-gui",
+            "--",
+            "--visual-corpus",
+        ],
     )
 }
 
 fn log_corpus() -> Result<(), String> {
     run(
         "cargo",
-        &["run", "--package", "cshell-gui", "--", "--log-corpus"],
+        &[
+            "run",
+            "--locked",
+            "--package",
+            "cshell-gui",
+            "--",
+            "--log-corpus",
+        ],
     )
 }
 
@@ -273,6 +327,7 @@ fn log_window_e2e() -> Result<(), String> {
         &[
             "run",
             "--release",
+            "--locked",
             "--package",
             "cshell-gui",
             "--",
@@ -287,6 +342,7 @@ fn workspace_window_e2e() -> Result<(), String> {
         &[
             "run",
             "--release",
+            "--locked",
             "--package",
             "cshell-gui",
             "--",
@@ -298,7 +354,14 @@ fn workspace_window_e2e() -> Result<(), String> {
 fn session_log() -> Result<(), String> {
     run(
         "cargo",
-        &["run", "--package", "cshell-gui", "--", "--session-log"],
+        &[
+            "run",
+            "--locked",
+            "--package",
+            "cshell-gui",
+            "--",
+            "--session-log",
+        ],
     )
 }
 

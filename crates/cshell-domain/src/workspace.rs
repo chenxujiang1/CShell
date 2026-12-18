@@ -60,13 +60,16 @@ pub enum SplitAxis {
     Vertical,
 }
 
-/// A saved Profile reference, never a command, credential, or live SessionId.
+/// A saved Profile reference or direct discovered local shell program, never a
+/// credential or live SessionId.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkspaceBinding {
     pub tab_id: TabId,
     pub profile_id: Option<ProfileId>,
     pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_program: Option<String>,
 }
 
 impl Default for WorkspaceDocument {

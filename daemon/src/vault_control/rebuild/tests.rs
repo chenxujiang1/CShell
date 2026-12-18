@@ -6,8 +6,9 @@ fn old_password() -> Secret {
 fn new_password() -> Secret {
     Secret::new(b"new-master-password".to_vec())
 }
-fn fixture() -> (tempfile::TempDir, Arc<VaultController>) {
-    let directory = tempfile::tempdir().unwrap();
+fn fixture() -> (cshell_ipc::PrivateTempDir, Arc<VaultController>) {
+    let directory =
+        cshell_ipc::PrivateTempDir::new_in(&std::env::temp_dir(), "cshell-vault-test-").unwrap();
     let controller = VaultController::new(directory.path().join("master.vault"));
     controller.create(&old_password(), 0).unwrap();
     let target = super::super::tests::target();

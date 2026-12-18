@@ -56,6 +56,8 @@ impl DesktopApp {
         self.workspace.remove(tab);
         self.pending_tab = None;
         self.pending_terminal_context = None;
+        self.pending_preferred_local_shell = None;
+        self.pending_launch_local_program = None;
         self.profile_panel.set_launch_error(None, None);
         self.view_model.input_warning = None;
         self.discard_closed_tab_view(tab);

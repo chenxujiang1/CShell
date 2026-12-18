@@ -88,10 +88,9 @@ impl TerminalPolicyService {
             return Err(invalid("noncanonical/oversized terminal policy request"));
         }
         let access = profiles.ok_or_else(|| unavailable("profile authority unavailable"))?;
-        access
-            .vault
-            .ensure_owned()
-            .map_err(|_| unavailable("credential storage is owned by another daemon"))?;
+        access.vault.ensure_owned().map_err(|error| {
+            unavailable(crate::vault_control::VaultController::ownership_error_message(error))
+        })?;
         let _gate = self.mutation.lock().await;
         let _profiles = access.catalog_mutation.lock().await;
         let profiles = access

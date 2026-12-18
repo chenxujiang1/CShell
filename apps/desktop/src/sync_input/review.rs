@@ -56,11 +56,19 @@ fn readable_body(text: &str) -> Zeroizing<String> {
     result
 }
 
+pub(crate) const MAX_REVIEW_PREVIEW_LINE_CHARS: usize = 4096;
+
+pub(crate) fn has_truncated_preview_line(text: &str) -> bool {
+    text.split('\n').any(|line| {
+        line.chars().take(MAX_REVIEW_PREVIEW_LINE_CHARS + 1).count() > MAX_REVIEW_PREVIEW_LINE_CHARS
+    })
+}
+
 /// Bound font layout for a pathological single line; payload remains untouched.
 fn bounded_line(line: &str) -> std::borrow::Cow<'_, str> {
-    if let Some((boundary, _)) = line.char_indices().nth(4096) {
+    if let Some((boundary, _)) = line.char_indices().nth(MAX_REVIEW_PREVIEW_LINE_CHARS) {
         std::borrow::Cow::Owned(format!(
-            "{} … [本行仅预览前 4096 字符，发送原文未截断]",
+            "{} … [本行仅预览前 {MAX_REVIEW_PREVIEW_LINE_CHARS} 字符，发送原文未截断]",
             &line[..boundary]
         ))
     } else {
@@ -84,10 +92,11 @@ pub(super) fn show(
     };
     let preview = readable_body(text);
     let lines: Vec<_> = preview.split('\n').collect();
-    let preview_truncated = lines
-        .iter()
-        .any(|line| line.chars().take(4097).count() > 4096);
-    let strong_warning = extra_ack(text, risk) || preview_truncated;
+    let preview_truncated = lines.iter().any(|line| {
+        line.chars().take(MAX_REVIEW_PREVIEW_LINE_CHARS + 1).count() > MAX_REVIEW_PREVIEW_LINE_CHARS
+    });
+    let content_warning = extra_ack(text, risk) || preview_truncated;
+    let strong_warning = content_warning || editor.cmd_expansion;
     let remote = targets
         .iter()
         .all(|target| target.kind == SyncInputTargetKind::Ssh);
@@ -105,11 +114,13 @@ pub(super) fn show(
             }
         )
     };
-    let send_label = format!(
-        "{}到 {} {noun}",
-        if paste { "粘贴" } else { "发送" },
-        targets.len()
-    );
+    let send_label = if paste && targets.len() == 1 {
+        "确认粘贴".to_owned()
+    } else if paste {
+        format!("确认粘贴到 {} {noun}", targets.len())
+    } else {
+        format!("发送到 {} {noun}", targets.len())
+    };
     let viewport = ctx.content_rect();
     // Logical points follow native DPI. Preserve margins and bound both axes.
     let width = (viewport.width() * 0.78)
@@ -150,8 +161,12 @@ pub(super) fn show(
                 left_label(ui, ui.available_width() - 36.0, 28.0, egui::RichText::new(&title).size(21.0).strong().color(theme::TEXT)).on_hover_text(&title);
                 if ui.add_sized([28.0, 28.0], egui::Button::new("×").frame(false)).on_hover_text(if paste { "取消本次粘贴" } else { "关闭预览并返回编辑，保留命令与目标" }).clicked() { decision = Decision::Edit; }
             });
-            header.colored_label(theme::ACCENT, if paste { "尚未粘贴 · 请核对目标和剪贴板内容" } else { "尚未发送 · 请核对接收主机和命令内容" });
-            if strong_warning {
+            if editor.cmd_expansion {
+                header.colored_label(theme::WARNING, "CMD 会展开 %变量%，启用延迟展开时还会处理 !，路径可能改变。");
+            } else {
+                header.colored_label(theme::ACCENT, if paste { "尚未粘贴 · 请核对目标和剪贴板内容" } else { "尚未发送 · 请核对接收主机和命令内容" });
+            }
+            if content_warning {
                 header.add(egui::Label::new(egui::RichText::new(if risk.destructive_command { "检测到可能有破坏性的命令，请仔细核对。" } else if preview_truncated { "超长行仅预览前 4096 字符，请核对完整内容后确认。" } else { "包含控制字符或不可见字符，请核对方括号标记。" }).color(theme::WARNING)).truncate());
             }
             header.separator();
@@ -205,12 +220,61 @@ pub(super) fn show(
                 if paste { "预览已过期，请取消并重新粘贴，以便重新核对目标。" } else { "预览已过期，请返回编辑后重新确认；命令与目标会保留。" }
             } else if append_enter { "发送后追加 Enter；多行内容中的换行也可能触发执行。" }
                 else { "不追加末尾 Enter；内容中已有的换行仍可能触发执行。" }).small().color(if expired { theme::WARNING } else { theme::MUTED })).truncate());
-            if strong_warning { footer.checkbox(&mut editor.risk_ack, if paste { "我已核对风险，并确认粘贴" } else { "我已核对风险，并确认发送" }); }
+            let was_acked = editor.risk_ack;
+            let enter_without_pointer = ui
+                .input(|i| i.key_pressed(egui::Key::Enter) && !i.pointer.any_released());
+            let risk_checkbox = if strong_warning {
+                let response = footer.checkbox(
+                    &mut editor.risk_ack,
+                    if paste {
+                        "我已核对风险，并确认粘贴"
+                    } else {
+                        "我已核对风险，并确认发送"
+                    },
+                );
+                if paste && !was_acked && editor.risk_ack && enter_without_pointer {
+                    // Require explicit Space or mouse click to tick the risk acknowledgement;
+                    // a stray Enter must never bypass risky-paste confirmation.
+                    editor.risk_ack = false;
+                }
+                Some(response)
+            } else {
+                None
+            };
+            let ack_newly_confirmed = !was_acked && editor.risk_ack;
+            let send_enabled = !expired && (!strong_warning || editor.risk_ack);
             footer.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add_enabled(!expired && (!strong_warning || editor.risk_ack), egui::Button::new(egui::RichText::new(&send_label).strong().color(theme::ACCENT)).fill(theme::ACCENT_FILL).min_size(egui::vec2(154.0, 34.0))).clicked() { decision = Decision::Send; }
-                let edit = ui.add_sized([104.0, 34.0], egui::Button::new(if paste { "取消粘贴" } else { "返回编辑" }));
-                if editor.review_focus_requested { edit.request_focus(); editor.review_focus_requested = false; }
-                if edit.clicked() { decision = Decision::Edit; }
+                let send = ui.add_enabled(
+                    send_enabled,
+                    egui::Button::new(egui::RichText::new(&send_label).strong().color(theme::ACCENT))
+                        .fill(theme::ACCENT_FILL)
+                        .min_size(egui::vec2(154.0, 34.0)),
+                );
+                if send.clicked() {
+                    decision = Decision::Send;
+                }
+                let edit = ui.add_sized(
+                    [104.0, 34.0],
+                    egui::Button::new(if paste { "取消粘贴" } else { "返回编辑" }),
+                );
+                if editor.review_focus_requested {
+                    if paste && send_enabled {
+                        send.request_focus();
+                    } else if let Some(checkbox) = &risk_checkbox
+                        && paste
+                        && !expired
+                    {
+                        checkbox.request_focus();
+                    } else {
+                        edit.request_focus();
+                    }
+                    editor.review_focus_requested = false;
+                } else if paste && send_enabled && ack_newly_confirmed {
+                    send.request_focus();
+                }
+                if edit.clicked() {
+                    decision = Decision::Edit;
+                }
                 ui.menu_button("详细信息", |ui| {
                     ui.set_max_width(360.0);
                     ui.label(format!("{}：{bytes} 字节", if paste { "粘贴数据" } else { "发送数据（含所选末尾 Enter）" }));
@@ -399,7 +463,7 @@ mod tests {
                         .to_owned(),
                         format!(
                             "{}到 {} 台主机",
-                            if paste { "粘贴" } else { "发送" },
+                            if paste { "确认粘贴" } else { "发送" },
                             targets.len()
                         ),
                         "详细信息".into(),
@@ -418,6 +482,291 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn paste_review_defaults_focus_to_confirm_and_guards_risky_paste_with_checkbox_focus() {
+        fn press(key: egui::Key) -> Vec<egui::Event> {
+            vec![
+                egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        }
+        #[allow(clippy::too_many_arguments)]
+        fn run_review(
+            ctx: &egui::Context,
+            window: WorkspaceWindowId,
+            editor: &mut ComposePanel,
+            action: &InputAction,
+            targets: &[SyncInputTarget],
+            risk: SyncInputRisk,
+            bytes: usize,
+            events: Vec<egui::Event>,
+        ) -> (Decision, egui::accesskit::TreeUpdate) {
+            let mut decision = Decision::Stay;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(960.0, 640.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    decision = show(ui.ctx(), window, editor, action, targets, risk, bytes);
+                },
+            );
+            out.textures_delta.clear();
+            (decision, out.platform_output.accesskit_update.unwrap())
+        }
+
+        let target = vec![SyncInputTarget {
+            tab_id: TabId::new(),
+            session_id: cshell_domain::SessionId::new(),
+            kind: SyncInputTargetKind::Local,
+            title: "PowerShell 7".into(),
+        }];
+
+        // A one-line CMD path can change even inside double quotes.
+        {
+            let ctx = crate::ui_layout_gate::context();
+            let window = WorkspaceWindowId::new();
+            let text = r#""C:\!NAME!\report.txt" "#;
+            let action = InputAction::Paste {
+                text: text.into(),
+                bracketed: true,
+            };
+            let risk = SyncInputRisk::inspect_text(text);
+            let mut review = super::super::PasteReview::default();
+            review.reset_for_drop(true);
+            let (_, tree) = run_review(
+                &ctx,
+                window,
+                &mut review.editor,
+                &action,
+                &target,
+                risk,
+                text.len(),
+                vec![],
+            );
+            assert!(
+                tree.nodes
+                    .iter()
+                    .any(|(_, node)| node.label() == Some("我已核对风险，并确认粘贴"))
+            );
+            let (decision, _) = run_review(
+                &ctx,
+                window,
+                &mut review.editor,
+                &action,
+                &target,
+                risk,
+                text.len(),
+                press(egui::Key::Enter),
+            );
+            assert!(decision == Decision::Stay && !review.editor.risk_ack);
+            review.reset();
+            assert!(!review.editor.cmd_expansion);
+        }
+
+        // 1) Ordinary multiline paste: label is "确认粘贴", default focus is confirm, Enter sends.
+        {
+            let ctx = crate::ui_layout_gate::context();
+            let window = WorkspaceWindowId::new();
+            let text = "echo one\necho two";
+            let action = InputAction::Paste {
+                text: text.into(),
+                bracketed: true,
+            };
+            let risk = SyncInputRisk::inspect_text(text);
+            let mut editor = ComposePanel {
+                review_started: Some(std::time::Instant::now()),
+                review_focus_requested: true,
+                ..Default::default()
+            };
+            let (decision, tree) = run_review(
+                &ctx,
+                window,
+                &mut editor,
+                &action,
+                &target,
+                risk,
+                text.len(),
+                vec![],
+            );
+            assert!(decision == Decision::Stay);
+            assert!(
+                tree.nodes
+                    .iter()
+                    .any(|(_, n)| n.label() == Some("确认粘贴")),
+                "single-target paste primary button should be labeled 确认粘贴"
+            );
+            let (decision, _) = run_review(
+                &ctx,
+                window,
+                &mut editor,
+                &action,
+                &target,
+                risk,
+                text.len(),
+                press(egui::Key::Enter),
+            );
+            assert!(decision == Decision::Send);
+        }
+
+        // 2) Ordinary multiline paste: Escape still cancels immediately.
+        {
+            let ctx = crate::ui_layout_gate::context();
+            let window = WorkspaceWindowId::new();
+            let text = "echo one\necho two";
+            let action = InputAction::Paste {
+                text: text.into(),
+                bracketed: true,
+            };
+            let risk = SyncInputRisk::inspect_text(text);
+            let mut editor = ComposePanel {
+                review_started: Some(std::time::Instant::now()),
+                review_focus_requested: true,
+                ..Default::default()
+            };
+            let _ = run_review(
+                &ctx,
+                window,
+                &mut editor,
+                &action,
+                &target,
+                risk,
+                text.len(),
+                vec![],
+            );
+            let (decision, _) = run_review(
+                &ctx,
+                window,
+                &mut editor,
+                &action,
+                &target,
+                risk,
+                text.len(),
+                press(egui::Key::Escape),
+            );
+            assert!(decision == Decision::Edit);
+        }
+
+        // 3) Risky paste (destructive command): focus defaults to risk checkbox; Enter does not send
+        //    until acknowledged; Space toggles ack and moves focus to 确认粘贴, then Enter sends.
+        {
+            let ctx = crate::ui_layout_gate::context();
+            let window = WorkspaceWindowId::new();
+            let text = "echo danger\nrm -rf /tmp/demo";
+            let action = InputAction::Paste {
+                text: text.into(),
+                bracketed: true,
+            };
+            let risk = SyncInputRisk::inspect_text(text);
+            assert!(risk.destructive_command);
+            let mut editor = ComposePanel {
+                review_started: Some(std::time::Instant::now()),
+                review_focus_requested: true,
+                ..Default::default()
+            };
+            let _ = run_review(
+                &ctx,
+                window,
+                &mut editor,
+                &action,
+                &target,
+                risk,
+                text.len(),
+                vec![],
+            );
+            let (decision, _) = run_review(
+                &ctx,
+                window,
+                &mut editor,
+                &action,
+                &target,
+                risk,
+                text.len(),
+                press(egui::Key::Enter),
+            );
+            assert!(
+                decision == Decision::Stay && !editor.risk_ack,
+                "Enter must not bypass risky paste acknowledgement"
+            );
+            let (decision, _) = run_review(
+                &ctx,
+                window,
+                &mut editor,
+                &action,
+                &target,
+                risk,
+                text.len(),
+                press(egui::Key::Space),
+            );
+            assert!(decision == Decision::Stay && editor.risk_ack);
+            let (decision, _) = run_review(
+                &ctx,
+                window,
+                &mut editor,
+                &action,
+                &target,
+                risk,
+                text.len(),
+                press(egui::Key::Enter),
+            );
+            assert!(decision == Decision::Send);
+        }
+
+        // 4) Multi-host Compose keeps default focus on 返回编辑 so stray Enter never broadcasts.
+        {
+            let ctx = crate::ui_layout_gate::context();
+            let window = WorkspaceWindowId::new();
+            let text = "hostname\ndf -h";
+            let action = InputAction::Compose {
+                text: text.into(),
+                append_enter: false,
+            };
+            let risk = SyncInputRisk::inspect_text(text);
+            let mut editor = ComposePanel {
+                review_started: Some(std::time::Instant::now()),
+                review_focus_requested: true,
+                ..Default::default()
+            };
+            let _ = run_review(
+                &ctx,
+                window,
+                &mut editor,
+                &action,
+                &target,
+                risk,
+                text.len(),
+                vec![],
+            );
+            let (decision, _) = run_review(
+                &ctx,
+                window,
+                &mut editor,
+                &action,
+                &target,
+                risk,
+                text.len(),
+                press(egui::Key::Enter),
+            );
+            assert!(decision == Decision::Edit);
         }
     }
 }

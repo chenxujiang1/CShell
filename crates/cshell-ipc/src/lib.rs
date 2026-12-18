@@ -48,27 +48,27 @@ mod windows_security;
 pub use codec::{FrameCodec, IpcError, read_envelope, write_envelope};
 pub use discovery::{
     DISCOVERY_SCHEMA_VERSION, DiscoveryError, DiscoveryPublication, DiscoveryRecord, RuntimePaths,
-    SingleInstanceGuard,
+    SingleInstanceGuard, decode_fixed_hex,
 };
 pub use handshake::{
     HandshakeError, HandshakePolicy, HandshakeProtocolError, NegotiatedHandshake, client_handshake,
     server_handshake,
 };
 pub use message::{
-    ColorKind, DeltaCodecError, Envelope, FrameDelta, FullFrame, Handshake, HandshakeAck,
-    HistorySearchCodecError, HistorySearchDirection, HistorySearchMatch, HistorySearchRequest,
-    HistorySearchResult, LocalLaunchOptions, LogPage, LogPageCodecError, LogPageRequest, LogRow,
-    LogStyleSpan, MAX_HISTORY_SEARCH_MATCHES, MAX_HISTORY_SEARCH_QUERY_BYTES,
-    MAX_HISTORY_SEARCH_SCAN_LINES, MAX_LOG_PAGE_ROWS, MAX_LOG_PAGE_STYLE_SPANS,
-    MAX_LOG_PAGE_TEXT_BYTES, MAX_TERMINAL_INPUT_BYTES, PROTOCOL_MAJOR, PROTOCOL_MINOR,
-    SFTP_UPLOAD_DIRECTORY_MINOR, SessionCloseRequest, SessionCloseResponse, SessionCreateRequest,
-    SessionCreateResponse, SessionFailureCode, SessionListRequest, SessionListResponse,
-    SessionSshTarget, SessionSummary, SnapshotCodecError, SnapshotRequest, TerminalCell,
-    TerminalCellWidth, TerminalColor, TerminalCompose, TerminalControlAction,
-    TerminalControlCodecError, TerminalControlResponse, TerminalControlStatus,
-    TerminalCursorAppearance, TerminalCursorShape, TerminalDeltaPayload, TerminalFramePayload,
-    TerminalInputRequest, TerminalKeyEvent, TerminalKeyKind, TerminalPaste, TerminalResizeRequest,
-    TerminalRowPatch, TerminalStyle, envelope, features,
+    ColorKind, DISCOVERED_LOCAL_SHELL_LAUNCH_MINOR, DeltaCodecError, Envelope, FrameDelta,
+    FullFrame, Handshake, HandshakeAck, HistorySearchCodecError, HistorySearchDirection,
+    HistorySearchMatch, HistorySearchRequest, HistorySearchResult, LocalLaunchOptions, LogPage,
+    LogPageCodecError, LogPageRequest, LogRow, LogStyleSpan, MAX_HISTORY_SEARCH_MATCHES,
+    MAX_HISTORY_SEARCH_QUERY_BYTES, MAX_HISTORY_SEARCH_SCAN_LINES, MAX_LOG_PAGE_ROWS,
+    MAX_LOG_PAGE_STYLE_SPANS, MAX_LOG_PAGE_TEXT_BYTES, MAX_TERMINAL_INPUT_BYTES, PROTOCOL_MAJOR,
+    PROTOCOL_MINOR, SFTP_UPLOAD_DIRECTORY_MINOR, SessionCloseRequest, SessionCloseResponse,
+    SessionCreateRequest, SessionCreateResponse, SessionFailureCode, SessionListRequest,
+    SessionListResponse, SessionLocalTarget, SessionSshTarget, SessionSummary, SnapshotCodecError,
+    SnapshotRequest, TerminalCell, TerminalCellWidth, TerminalColor, TerminalCompose,
+    TerminalControlAction, TerminalControlCodecError, TerminalControlResponse,
+    TerminalControlStatus, TerminalCursorAppearance, TerminalCursorShape, TerminalDeltaPayload,
+    TerminalFramePayload, TerminalInputRequest, TerminalKeyEvent, TerminalKeyKind, TerminalPaste,
+    TerminalResizeRequest, TerminalRowPatch, TerminalStyle, envelope, features,
 };
 pub use replica::{
     ApplyResult, ReplicaError, ReplicaState, TerminalReplicaError, TerminalReplicaState,
@@ -93,8 +93,8 @@ mod upload_source;
 pub use upload_source::{UploadSourceError, UploadSourceFingerprint, fingerprint_upload_source};
 mod vault;
 pub use export_file::{
-    ExportDirectoryStaging, ExportFileError, ExportStaging, ExportTransferControl,
-    publish_export_file,
+    ExportDirectoryStaging, ExportFileError, ExportStaging, ExportTransferControl, PrivateTempDir,
+    create_private_dir_exclusive, publish_export_file,
 };
 pub use vault::{
     CredentialPackageItem, CredentialPackagePreview, KeyboardAuthAnswer, KeyboardAuthChallenge,

@@ -106,9 +106,9 @@ jobs:
           - macos-15
           - macos-15-intel
     runs-on: ${{ matrix.os }}
-    # Windows and Intel Mac hosted runners need room for cold optimized builds.
+    # Allow for cold optimized builds on both Mac architectures, especially Intel.
     # Individual probe timeouts and resource/performance budgets stay enforced.
-    timeout-minutes: ${{ (matrix.os == 'windows-latest' || matrix.os == 'macos-15-intel') && 60 || 30 }}
+    timeout-minutes: ${{ matrix.os == 'macos-15-intel' && 120 || matrix.os == 'ubuntu-latest' && 30 || 60 }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.97.1
@@ -163,7 +163,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.95.0
       - uses: Swatinem/rust-cache@v2
-      - run: bash .github/scripts/run-with-diagnostics.sh cargo check --workspace --all-features --locked
+      - run: bash .github/scripts/run-with-diagnostics.sh cargo check --workspace --all-targets --all-features --locked
 
   openssh-interop:
     runs-on: ubuntu-latest

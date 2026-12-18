@@ -396,8 +396,8 @@ impl TaskScheduler {
                             || connect_expired
                         {
                             drop(lease);
-                            let reason = if signals.cancel.reason().is_some() {
-                                TaskStopReason::UserCancelled
+                            let reason = if let Some(reason) = signals.cancel.reason() {
+                                connect_abort_reason(reason)
                             } else if self.total_expired(record)? {
                                 TaskStopReason::TotalTimeout
                             } else {
@@ -519,8 +519,8 @@ impl TaskScheduler {
             }
         }
         if record.meta().state != TaskState::Cancelling {
-            let reason = if cancel.reason().is_some() {
-                Some(TaskStopReason::UserCancelled)
+            let reason = if let Some(reason) = cancel.reason() {
+                Some(run_stop_reason(reason))
             } else if self.total_expired(record)? {
                 Some(TaskStopReason::TotalTimeout)
             } else if policy.failure_limit.is_some_and(|limit| {
@@ -699,4 +699,24 @@ async fn worker(
     };
     let _ = tokio::time::timeout(CLOSE_TIMEOUT, connection.close()).await;
     WorkerDone { host, reason }
+}
+
+fn run_stop_reason(reason: TaskStopReason) -> TaskStopReason {
+    match reason {
+        TaskStopReason::UserCancelled
+        | TaskStopReason::TotalTimeout
+        | TaskStopReason::FailureThreshold
+        | TaskStopReason::CanaryFailed => reason,
+        _ => TaskStopReason::UserCancelled,
+    }
+}
+
+fn connect_abort_reason(reason: TaskStopReason) -> TaskStopReason {
+    match reason {
+        TaskStopReason::OutputFailure
+        | TaskStopReason::ExecRejected
+        | TaskStopReason::StepTimeout
+        | TaskStopReason::QueueTimeout => TaskStopReason::UserCancelled,
+        other => other,
+    }
 }

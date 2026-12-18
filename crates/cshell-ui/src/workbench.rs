@@ -229,9 +229,12 @@ pub fn draw_workbench_chrome(ui: &mut egui::Ui, model: &mut WorkbenchViewModel) 
                         action(
                             ui,
                             model,
-                            "打开本地终端",
-                            WorkbenchMenuCommand::NewWorkspaceTab,
+                            "新建本地终端配置…",
+                            WorkbenchMenuCommand::NewLocalProfile,
                         );
+                        ui.menu_button("打开本地终端", |ui| {
+                            ssh_chrome::local_shell_menu_body(ui, model, None);
+                        });
                         action(ui, model, "会话管理…", WorkbenchMenuCommand::SshConnections);
                         ui.separator();
                         action(
@@ -333,6 +336,51 @@ pub fn draw_workbench_chrome(ui: &mut egui::Ui, model: &mut WorkbenchViewModel) 
                                 "关闭当前标签",
                                 WorkbenchMenuCommand::CloseWorkspaceTab(tab),
                             );
+                            let has_other = tabs_in_tab_group(model, tab).len() > 1;
+                            if crate::form::menu_item(
+                                ui,
+                                "关闭其他标签页",
+                                has_other && !model.ssh_control_busy && !model.layout_paused,
+                            )
+                            .clicked()
+                            {
+                                model.menu_command =
+                                    Some(WorkbenchMenuCommand::CloseWorkspaceTabs(
+                                        TabCloseScope::Other(tab),
+                                    ));
+                                ui.close();
+                            }
+                        }
+                        let focused_tabs = focused_group_tabs(model);
+                        if !focused_tabs.is_empty() {
+                            let has_disconnected =
+                                focused_tabs.iter().any(|t| is_tab_disconnected(model, *t));
+                            if crate::form::menu_item(
+                                ui,
+                                "关闭已断开的标签页",
+                                has_disconnected && !model.ssh_control_busy && !model.layout_paused,
+                            )
+                            .clicked()
+                            {
+                                model.menu_command =
+                                    Some(WorkbenchMenuCommand::CloseWorkspaceTabs(
+                                        TabCloseScope::Disconnected(None),
+                                    ));
+                                ui.close();
+                            }
+                            if crate::form::menu_item(
+                                ui,
+                                "关闭所有标签页",
+                                !model.ssh_control_busy && !model.layout_paused,
+                            )
+                            .clicked()
+                            {
+                                model.menu_command =
+                                    Some(WorkbenchMenuCommand::CloseWorkspaceTabs(
+                                        TabCloseScope::All(None),
+                                    ));
+                                ui.close();
+                            }
                         }
                         if model.can_reconnect_ssh {
                             action(
@@ -364,7 +412,7 @@ pub fn draw_workbench_chrome(ui: &mut egui::Ui, model: &mut WorkbenchViewModel) 
                         ui.separator();
                         if ui
                             .add_enabled(
-                                model.selected.is_some(),
+                                model.selected.is_some() && !model.ssh_control_busy,
                                 egui::Button::new("终止会话进程…"),
                             )
                             .clicked()
@@ -1164,6 +1212,40 @@ fn sidebar_auto_width(ui: &egui::Ui, model: &WorkbenchViewModel) -> f32 {
     width.min((ui.available_width() * 0.4).clamp(220.0, 520.0))
 }
 
+fn sidebar_auto_width_cached(ui: &egui::Ui, model: &WorkbenchViewModel) -> f32 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (ui.available_width().round() as i32).hash(&mut hasher);
+    model.profile_folders.len().hash(&mut hasher);
+    for folder in &model.profile_folders {
+        folder.id.hash(&mut hasher);
+        folder.parent_id.hash(&mut hasher);
+        folder.name.hash(&mut hasher);
+    }
+    model.saved_ssh_profiles.len().hash(&mut hasher);
+    for profile in &model.saved_ssh_profiles {
+        profile.id.hash(&mut hasher);
+        profile.folder_id.hash(&mut hasher);
+        profile.name.hash(&mut hasher);
+        profile.target.hash(&mut hasher);
+    }
+    model.sessions.len().hash(&mut hasher);
+    for session in &model.sessions {
+        session.id.hash(&mut hasher);
+        session.title.hash(&mut hasher);
+    }
+    let key = hasher.finish();
+    let cache_id = egui::Id::new("classic-session-tree-auto-width");
+    if let Some((cached_key, cached_width)) = ui.data(|data| data.get_temp::<(u64, f32)>(cache_id))
+        && cached_key == key
+    {
+        return cached_width;
+    }
+    let computed = sidebar_auto_width(ui, model);
+    ui.data_mut(|data| data.insert_temp(cache_id, (key, computed)));
+    computed
+}
+
 fn draw_sidebar(ui: &mut egui::Ui, model: &mut WorkbenchViewModel) {
     if model.sidebar_hidden {
         return;
@@ -1199,10 +1281,10 @@ fn draw_sidebar(ui: &mut egui::Ui, model: &mut WorkbenchViewModel) {
             );
         }
     }
-    let auto_width = sidebar_auto_width(ui, model);
-    let width = model.sidebar_width.map_or(auto_width, |width| {
-        width.clamp(SIDEBAR_MIN_WIDTH, max_width)
-    });
+    let width = model.sidebar_width.map_or_else(
+        || sidebar_auto_width_cached(ui, model),
+        |width| width.clamp(SIDEBAR_MIN_WIDTH, max_width),
+    );
     let folders = model.profile_folders.clone();
     let profiles = model.saved_ssh_profiles.clone();
     egui::Panel::left("classic-session-tree")
@@ -1305,9 +1387,16 @@ fn draw_sidebar(ui: &mut egui::Ui, model: &mut WorkbenchViewModel) {
                                         .color(MUTED),
                                 );
                                 ui.add_space(10.0);
-                                if ui.button("新建 SSH 会话").clicked() {
-                                    model.menu_command = Some(WorkbenchMenuCommand::NewSshProfile);
-                                }
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui.button("新建 SSH 会话").clicked() {
+                                        model.menu_command =
+                                            Some(WorkbenchMenuCommand::NewSshProfile);
+                                    }
+                                    if ui.button("新建本地终端").clicked() {
+                                        model.menu_command =
+                                            Some(WorkbenchMenuCommand::NewLocalProfile);
+                                    }
+                                });
                                 ui.add_space(16.0);
                             } else if !profiles.iter().any(|p| matches_profile(p, &search))
                                 && !search.is_empty()
@@ -1337,7 +1426,11 @@ fn draw_sidebar(ui: &mut egui::Ui, model: &mut WorkbenchViewModel) {
                                     if label.clicked() {
                                         model.selected = Some(session.id);
                                     }
-                                    if ui.small_button("×")
+                                    if ui
+                                        .add_enabled(
+                                            !model.ssh_control_busy,
+                                            egui::Button::new("×").small(),
+                                        )
                                         .on_hover_text("移除此会话；运行中的进程将在确认后终止，不删除保存的连接配置")
                                         .clicked()
                                     {
@@ -1348,7 +1441,13 @@ fn draw_sidebar(ui: &mut egui::Ui, model: &mut WorkbenchViewModel) {
                                             if let Some(tab) = model.tabs.iter().find(|tab| tab.session_id == Some(session.id)).map(|tab| tab.id) {
                                                 action(ui, model, "关闭标签", WorkbenchMenuCommand::CloseWorkspaceTab(tab));
                                             }
-                                            if ui.button("移除会话…").clicked() {
+                                            if ui
+                                                .add_enabled(
+                                                    !model.ssh_control_busy,
+                                                    egui::Button::new("移除会话…"),
+                                                )
+                                                .clicked()
+                                            {
                                                 prompt_termination(model, session.id);
                                                 ui.close();
                                             }
@@ -1396,10 +1495,157 @@ fn duplicate_channel_action(ui: &mut egui::Ui, model: &mut WorkbenchViewModel, t
     }
 }
 
-fn tab_context(ui: &mut egui::Ui, model: &mut WorkbenchViewModel, tab: TabId, started: bool) {
-    let _ssh = is_ssh_tab(model, tab);
+pub(super) fn is_tab_disconnected(model: &WorkbenchViewModel, tab: TabId) -> bool {
+    if model.disconnected_tabs.contains(&tab) {
+        return true;
+    }
+    if model.ssh_tab_states.get(&tab).copied() == Some(SshConnectionState::Disconnected) {
+        return true;
+    }
+    model
+        .tabs
+        .iter()
+        .find(|t| t.id == tab)
+        .is_some_and(|t| t.session_id.is_none())
+}
+
+fn window_group_ids(
+    doc: &WorkspaceDocument,
+    window_id: Option<WorkspaceWindowId>,
+) -> Vec<TabGroupId> {
+    let Some(window) = window_id
+        .and_then(|id| doc.windows.iter().find(|w| w.id == id))
+        .or_else(|| doc.windows.first())
+    else {
+        return Vec::new();
+    };
+    let mut stack = vec![window.root];
+    let mut visited = std::collections::BTreeSet::new();
+    let mut groups = Vec::new();
+    while let Some(id) = stack.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        if let Some(pane) = doc.panes.iter().find(|p| p.id == id) {
+            match pane.content {
+                WorkspacePaneContent::Tabs { group_id } => groups.push(group_id),
+                WorkspacePaneContent::Split { first, second, .. } => {
+                    stack.push(second);
+                    stack.push(first);
+                }
+            }
+        }
+    }
+    groups
+}
+
+pub(super) fn focused_group_tabs(model: &WorkbenchViewModel) -> Vec<TabId> {
+    let Some(doc) = &model.workspace_document else {
+        return model.tabs.iter().map(|t| t.id).collect();
+    };
+    let Some(window) = model
+        .workspace_window_id
+        .and_then(|id| doc.windows.iter().find(|w| w.id == id))
+        .or_else(|| doc.windows.first())
+    else {
+        return Vec::new();
+    };
+    let groups = window_group_ids(doc, Some(window.id));
+    if !groups.contains(&window.focused_group) {
+        return Vec::new();
+    }
+    doc.tab_groups
+        .iter()
+        .find(|g| g.id == window.focused_group)
+        .map_or_else(Vec::new, |g| g.tabs.clone())
+}
+
+pub(super) fn tabs_in_tab_group(model: &WorkbenchViewModel, tab: TabId) -> Vec<TabId> {
+    let Some(doc) = &model.workspace_document else {
+        return if model.tabs.iter().any(|t| t.id == tab) {
+            model.tabs.iter().map(|t| t.id).collect()
+        } else {
+            Vec::new()
+        };
+    };
+    let groups = window_group_ids(doc, model.workspace_window_id);
+    doc.tab_groups
+        .iter()
+        .find(|g| groups.contains(&g.id) && g.tabs.contains(&tab))
+        .map_or_else(Vec::new, |g| g.tabs.clone())
+}
+
+fn tab_menu_item(
+    ui: &mut egui::Ui,
+    model: &mut WorkbenchViewModel,
+    label: &str,
+    enabled: bool,
+    command: WorkbenchMenuCommand,
+) {
+    if ui
+        .add_enabled_ui(enabled, |ui| {
+            ui.add_sized(
+                [ui.available_width(), 22.0],
+                egui::Button::new(label).right_text(()),
+            )
+        })
+        .inner
+        .clicked()
+    {
+        model.menu_command = Some(command);
+        ui.close();
+    }
+}
+
+fn tab_strip_blank_context(
+    ui: &mut egui::Ui,
+    model: &mut WorkbenchViewModel,
+    group_id: Option<TabGroupId>,
+    tabs: &[TabId],
+) {
+    ui.spacing_mut().item_spacing.y = 2.0;
+    ui.spacing_mut().button_padding = egui::vec2(8.0, 2.0);
+    let can_act = !model.ssh_control_busy && !model.layout_paused;
+    tab_menu_item(
+        ui,
+        model,
+        "新建本地终端",
+        can_act,
+        group_id.map_or(
+            WorkbenchMenuCommand::NewWorkspaceTab,
+            WorkbenchMenuCommand::NewWorkspaceTabInGroup,
+        ),
+    );
+    ui.separator();
+    let has_disconnected = tabs.iter().any(|tab| is_tab_disconnected(model, *tab));
+    tab_menu_item(
+        ui,
+        model,
+        "关闭已断开的标签页",
+        can_act && has_disconnected,
+        WorkbenchMenuCommand::CloseWorkspaceTabs(TabCloseScope::Disconnected(group_id)),
+    );
+    tab_menu_item(
+        ui,
+        model,
+        "关闭所有标签页",
+        can_act && !tabs.is_empty(),
+        WorkbenchMenuCommand::CloseWorkspaceTabs(TabCloseScope::All(group_id)),
+    );
+}
+
+fn tab_context(
+    ui: &mut egui::Ui,
+    model: &mut WorkbenchViewModel,
+    tab: TabId,
+    group_id: Option<TabGroupId>,
+    tabs_in_group: &[TabId],
+    started: bool,
+) {
+    ui.spacing_mut().item_spacing.y = 2.0;
+    ui.spacing_mut().button_padding = egui::vec2(8.0, 2.0);
     if started {
-        action(
+        tab_menu_item(
             ui,
             model,
             if is_ssh_tab(model, tab) {
@@ -1407,48 +1653,97 @@ fn tab_context(ui: &mut egui::Ui, model: &mut WorkbenchViewModel, tab: TabId, st
             } else {
                 "复制为新会话"
             },
+            true,
             WorkbenchMenuCommand::CloneWorkspaceSession(tab),
         );
         if is_ssh_tab(model, tab) {
             duplicate_channel_action(ui, model, tab);
         }
     } else {
-        action(
+        tab_menu_item(
             ui,
             model,
             "连接此会话",
+            true,
             WorkbenchMenuCommand::OpenWorkspaceTab(tab),
         );
     }
-    action(
+    ui.separator();
+    let can_close = !model.ssh_control_busy && !model.layout_paused;
+    let index = tabs_in_group.iter().position(|t| *t == tab);
+    let has_other = tabs_in_group.len() > 1;
+    let has_left = index.is_some_and(|i| i > 0);
+    let has_right = index.is_some_and(|i| i + 1 < tabs_in_group.len());
+    let has_disconnected = tabs_in_group.iter().any(|t| is_tab_disconnected(model, *t));
+    tab_menu_item(
         ui,
         model,
         "关闭标签",
+        can_close,
         WorkbenchMenuCommand::CloseWorkspaceTab(tab),
     );
+    tab_menu_item(
+        ui,
+        model,
+        "关闭其他标签页",
+        can_close && has_other,
+        WorkbenchMenuCommand::CloseWorkspaceTabs(TabCloseScope::Other(tab)),
+    );
+    tab_menu_item(
+        ui,
+        model,
+        "关闭左侧标签页",
+        can_close && has_left,
+        WorkbenchMenuCommand::CloseWorkspaceTabs(TabCloseScope::LeftOf(tab)),
+    );
+    tab_menu_item(
+        ui,
+        model,
+        "关闭右侧标签页",
+        can_close && has_right,
+        WorkbenchMenuCommand::CloseWorkspaceTabs(TabCloseScope::RightOf(tab)),
+    );
+    tab_menu_item(
+        ui,
+        model,
+        "关闭已断开的标签页",
+        can_close && has_disconnected,
+        WorkbenchMenuCommand::CloseWorkspaceTabs(TabCloseScope::Disconnected(group_id)),
+    );
+    tab_menu_item(
+        ui,
+        model,
+        "关闭所有标签页",
+        can_close && !tabs_in_group.is_empty(),
+        WorkbenchMenuCommand::CloseWorkspaceTabs(TabCloseScope::All(group_id)),
+    );
     ui.separator();
-    action(
+    tab_menu_item(
         ui,
         model,
         "向左移动",
+        true,
         WorkbenchMenuCommand::MoveWorkspaceTab(tab, -1),
     );
-    action(
+    tab_menu_item(
         ui,
         model,
         "向右移动",
+        true,
         WorkbenchMenuCommand::MoveWorkspaceTab(tab, 1),
     );
-    action(
+    tab_menu_item(
         ui,
         model,
         "向右分屏",
+        true,
         WorkbenchMenuCommand::SplitWorkspace(SplitAxis::Horizontal),
     );
-    action(
+    tab_menu_item(
         ui,
         model,
         "向下分屏",
+        true,
         WorkbenchMenuCommand::SplitWorkspace(SplitAxis::Vertical),
     );
     let Some(document) = model.workspace_document.clone() else {
@@ -1459,10 +1754,11 @@ fn tab_context(ui: &mut egui::Ui, model: &mut WorkbenchViewModel, tab: TabId, st
         .or_else(|| document.windows.first().map(|w| w.id));
     for (index, window) in document.windows.iter().enumerate() {
         if Some(window.id) != current && model.available_windows.contains(&window.id) {
-            action(
+            tab_menu_item(
                 ui,
                 model,
                 &format!("移到窗口 {}", index + 1),
+                !model.ssh_control_busy,
                 WorkbenchMenuCommand::MoveTabToWindow(tab, window.id),
             );
         }
@@ -1494,10 +1790,11 @@ fn tab_context(ui: &mut egui::Ui, model: &mut WorkbenchViewModel, tab: TabId, st
                             .iter()
                             .any(|g| g.id == group_id && !g.tabs.contains(&tab))
                         {
-                            action(
+                            tab_menu_item(
                                 ui,
                                 model,
                                 &format!("移到分屏 {ordinal}"),
+                                true,
                                 WorkbenchMenuCommand::MoveTabToGroup(tab, group_id),
                             );
                         }
@@ -1524,9 +1821,10 @@ fn tab_strip(
     active: Option<TabId>,
     header: egui::Rect,
     id: egui::Id,
+    group_id: Option<TabGroupId>,
 ) {
     ui.painter().rect_filled(header, 0.0, TAB_BAR);
-    let header = tab_navigation::header(ui, model, header, id);
+    let header = tab_navigation::header(ui, model, header, id, group_id);
     let reveal_key = id.with("last-visible-tab");
     let previous = ui
         .ctx()
@@ -1556,6 +1854,7 @@ fn tab_strip(
             ui.visuals_mut().widgets.hovered.fg_stroke = Stroke::new(1.0, INK);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 3.0;
+                let strip_left = ui.cursor().min.x;
                 for tab in tabs {
                     let saved = model.tabs.iter().find(|t| t.id == *tab).cloned();
                     let title = saved
@@ -1695,7 +1994,7 @@ fn tab_strip(
                                     response.context_menu(|ui| {
                                         ui.set_style(ui.ctx().style_of(egui::Theme::Dark));
                                         crate::form::menu_body(ui, |ui| {
-                                            tab_context(ui, model, *tab, started)
+                                            tab_context(ui, model, *tab, group_id, tabs, started)
                                         });
                                     });
                                     if ui
@@ -1723,6 +2022,36 @@ fn tab_strip(
                         }
                     });
                 }
+                let used_width = (ui.cursor().min.x - strip_left).max(0.0);
+                let blank_width = (header.width() - used_width - 10.0).max(24.0);
+                let (_, blank_response) =
+                    ui.allocate_exact_size(egui::vec2(blank_width, 30.0), egui::Sense::click());
+                blank_response.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::WidgetType::Other,
+                        !model.layout_paused && !model.ssh_control_busy,
+                        "标签栏空白区域",
+                    )
+                });
+                let preferred_label = ssh_chrome::preferred_local_shell_label(model).to_owned();
+                let blank_response = blank_response.on_hover_text(format!(
+                    "双击空白处快速打开本地终端（{preferred_label}）\n右键管理标签页"
+                ));
+                if blank_response.double_clicked()
+                    && !model.layout_paused
+                    && !model.ssh_control_busy
+                {
+                    model.menu_command = Some(group_id.map_or(
+                        WorkbenchMenuCommand::NewWorkspaceTab,
+                        WorkbenchMenuCommand::NewWorkspaceTabInGroup,
+                    ));
+                }
+                blank_response.context_menu(|ui| {
+                    ui.set_style(ui.ctx().style_of(egui::Theme::Dark));
+                    crate::form::menu_body(ui, |ui| {
+                        tab_strip_blank_context(ui, model, group_id, tabs);
+                    });
+                });
             });
         });
 }
@@ -1734,12 +2063,13 @@ fn pane_body(
     tabs: &[TabId],
     active: Option<TabId>,
     id: egui::Id,
+    group_id: Option<TabGroupId>,
 ) -> egui::Rect {
     let header = egui::Rect::from_min_max(
         rect.min,
         egui::pos2(rect.max.x, (rect.min.y + 34.0).min(rect.max.y)),
     );
-    tab_strip(ui, model, tabs, active, header, id);
+    tab_strip(ui, model, tabs, active, header, id, group_id);
     let content = egui::Rect::from_min_max(egui::pos2(rect.min.x, header.max.y), rect.max);
     let content = active.map_or(content, |tab| {
         ssh_chrome::identity(ui, model, content, tab, id)
@@ -1887,6 +2217,7 @@ pub(super) fn draw_pane(
                 &group.tabs,
                 group.active_tab,
                 egui::Id::new(group_id),
+                Some(group_id),
             );
             // Only paint the inset edge: an opaque egui body would cover the GPU terminal.
             ui.painter().rect_stroke(
@@ -2003,6 +2334,7 @@ pub fn draw_workbench_content(ui: &mut egui::Ui, model: &mut WorkbenchViewModel)
                     &tabs,
                     model.selected_tab,
                     egui::Id::new("fallback-tabs"),
+                    None,
                 )
             }
         })
@@ -2011,6 +2343,62 @@ pub fn draw_workbench_content(ui: &mut egui::Ui, model: &mut WorkbenchViewModel)
 
 fn draw_dialogs(context: &egui::Context, model: &mut WorkbenchViewModel) {
     tab_navigation::draw(context, model);
+    if let Some(mut confirm) = model.confirm_batch_close.clone() {
+        let mut confirmed = false;
+        let mut cancelled = false;
+        let response =
+            egui::Modal::new(egui::Id::new("cshell-batch-close-dialog")).show(context, |ui| {
+                ui.set_width((context.content_rect().width() - 48.0).clamp(280.0, 460.0));
+                ui.heading(&confirm.title);
+                ui.add_space(6.0);
+                ui.label(format!(
+                    "即将关闭 {} 个标签页，其中 {} 个会话仍在运行。",
+                    confirm.total_tabs, confirm.active_sessions
+                ));
+                if let Some(notice) = &confirm.refreshed_notice {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(notice).size(12.0).color(theme::WARNING));
+                }
+                ui.label(
+                    RichText::new(
+                        "关闭后将终止运行中的进程并移除会话，已保存的连接配置不会受影响。",
+                    )
+                    .size(12.0)
+                    .color(MUTED),
+                );
+                ui.add_space(10.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let confirm_btn = ui.add_sized(
+                        [108.0, 32.0],
+                        egui::Button::new(RichText::new("确认关闭").strong().color(ACCENT))
+                            .fill(theme::ACCENT_FILL),
+                    );
+                    if confirm.focus_requested {
+                        confirm_btn.request_focus();
+                        confirm.focus_requested = false;
+                    }
+                    if confirm_btn.clicked() {
+                        confirmed = true;
+                    }
+                    if ui
+                        .add_sized([84.0, 32.0], egui::Button::new("取消"))
+                        .clicked()
+                    {
+                        cancelled = true;
+                    }
+                });
+            });
+        if confirmed {
+            model.confirm_batch_close = None;
+            model.menu_command = Some(WorkbenchMenuCommand::ConfirmCloseWorkspaceTabs(
+                confirm.scope,
+            ));
+        } else if cancelled || response.should_close() {
+            model.confirm_batch_close = None;
+        } else {
+            model.confirm_batch_close = Some(confirm);
+        }
+    }
     if model.confirm_terminate {
         let response = egui::Modal::new(egui::Id::new("cshell-terminate-dialog"))
             .show(context, |ui| {

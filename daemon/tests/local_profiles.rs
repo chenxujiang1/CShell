@@ -90,6 +90,7 @@ async fn create(
             connection_diagnostics: false,
             source_ssh_session_id: None,
             local_launch: None,
+            local_shell_program: None,
             profile_id: Some(id.as_uuid().as_bytes().to_vec()),
             rows: 24,
             cols: 100,
@@ -100,6 +101,57 @@ async fn create(
         return Err("missing create response".into());
     };
     Ok(response)
+}
+
+#[cfg(unix)]
+#[test]
+fn daemon_guardian_preserves_pty_tail_and_closes_running_session() -> Result<(), Box<dyn Error>> {
+    use cshell_domain::TerminalSize;
+    use cshell_local::{LocalProfile, WorkingDirectoryPolicy};
+    use cshelld::LocalTerminalSession;
+
+    let temp = tempfile::tempdir()?;
+    let mut profile = LocalProfile {
+        name: "daemon guardian test".into(),
+        program: "/bin/sh".into(),
+        args: vec!["-c".into(), "printf CSHELL_GUARDIAN_TAIL".into()],
+        cwd_policy: WorkingDirectoryPolicy::Inherit,
+        env_overrides: BTreeMap::new(),
+    };
+    let size = TerminalSize::cells(24, 80);
+    let guardian = env!("CARGO_BIN_EXE_cshelld");
+    let journal = temp.path().join("guardian-tail.csjr");
+    let mut session = LocalTerminalSession::spawn_guarded(&profile, size, &journal, 32, guardian)?;
+    let status = session.wait_for_exit(Duration::from_secs(5))?;
+    assert!(status.success, "guardian status: {status:?}");
+    let snapshot = session.snapshots().latest().ok_or("missing PTY snapshot")?;
+    let rendered: String = snapshot.cells.iter().map(|cell| cell.character).collect();
+    assert!(rendered.contains("CSHELL_GUARDIAN_TAIL"));
+    let recording: Vec<_> = cshell_output_store::scan(&journal, false)?
+        .records
+        .into_iter()
+        .flat_map(|record| record.payload)
+        .collect();
+    assert!(String::from_utf8_lossy(&recording).contains("CSHELL_GUARDIAN_TAIL"));
+
+    profile.args[1] = "printf CSHELL_GUARDIAN_RUNNING; exec sleep 30".into();
+    let journal = temp.path().join("guardian-close.csjr");
+    let mut session = LocalTerminalSession::spawn_guarded(&profile, size, journal, 32, guardian)?;
+    let snapshots = session.snapshots();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !snapshots.latest().is_some_and(|snapshot| {
+        let rendered: String = snapshot.cells.iter().map(|cell| cell.character).collect();
+        rendered.contains("CSHELL_GUARDIAN_RUNNING")
+    }) {
+        if std::time::Instant::now() >= deadline {
+            return Err("guardian PTY did not start".into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let started = std::time::Instant::now();
+    session.kill()?;
+    assert!(started.elapsed() < Duration::from_secs(5));
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -459,6 +511,7 @@ async fn local_configuration_and_discovery_require_capability() -> Result<(), Bo
                     connection_diagnostics: false,
                     source_ssh_session_id: None,
                     local_launch: None,
+                    local_shell_program: None,
                     profile_id: Some(record.id.as_uuid().as_bytes().to_vec()),
                     rows: 24,
                     cols: 80,
@@ -666,6 +719,7 @@ async fn local_launch_isolation_probe() -> Result<(), Box<dyn Error>> {
         cols: 80,
         profile_id: Some(record.id.as_uuid().as_bytes().to_vec()),
         local_launch: Some(launch.clone()),
+        local_shell_program: None,
     };
     let response = exchange_features(
         Arc::clone(&service),

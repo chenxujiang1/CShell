@@ -339,13 +339,7 @@ impl BatchUploadService {
             .iter()
             .find(|row| row.host_id == host)
             .ok_or(UploadRepositoryError::Missing)?;
-        if row.revision != revision
-            || row.phase != UploadPhase::Unknown
-            || !row.temporary_owned
-            || row.verified
-            || row.committed
-            || row.intent == UploadIntent::Publish
-        {
+        if row.revision != revision || !row.can_resume() {
             return Err(UploadRepositoryError::Conflict);
         }
         let mut active = self
@@ -393,5 +387,196 @@ impl BatchUploadService {
             .runner
             .resolve(id, host, revision, confirmed, adopt)
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cshell_domain::*;
+    use sha2::{Digest, Sha256};
+    use std::collections::BTreeSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Debug)]
+    struct StaticUploadRepo {
+        snapshot: BatchUploadSnapshot,
+        rows: Mutex<Vec<UploadTarget>>,
+    }
+
+    #[async_trait::async_trait]
+    impl UploadRepository for StaticUploadRepo {
+        async fn list_uploads(
+            &self,
+            _: Option<TaskRunId>,
+            _: usize,
+        ) -> Result<Vec<UploadRunSummary>, UploadRepositoryError> {
+            Ok(Vec::new())
+        }
+        async fn create_upload(
+            &self,
+            _: &BatchUploadSnapshot,
+        ) -> Result<(), UploadRepositoryError> {
+            Err(UploadRepositoryError::Conflict)
+        }
+        async fn load_upload(
+            &self,
+            id: TaskRunId,
+        ) -> Result<Option<(BatchUploadSnapshot, Vec<UploadTarget>)>, UploadRepositoryError>
+        {
+            Ok((id == self.snapshot.id).then(|| {
+                (
+                    self.snapshot.clone(),
+                    self.rows
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone(),
+                )
+            }))
+        }
+        async fn commit_upload_target(
+            &self,
+            _: &UploadTarget,
+            _: &UploadTarget,
+        ) -> Result<(), UploadRepositoryError> {
+            Err(UploadRepositoryError::Conflict)
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct CountingUploadExecutor(AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl UploadExecutor for CountingUploadExecutor {
+        async fn source(
+            &self,
+            _: &BatchUploadSnapshot,
+        ) -> Result<Box<dyn UploadSource>, UploadReason> {
+            Err(UploadReason::Unsupported)
+        }
+        async fn connect(
+            &self,
+            _: &BatchUploadSnapshot,
+            _: HostId,
+            _: TaskCancellation,
+        ) -> Result<Box<dyn UploadRemote>, UploadReason> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(UploadReason::Connection)
+        }
+    }
+
+    #[tokio::test]
+    async fn resume_rejects_temporary_cleaned_unknown_upload_before_spawning()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let profile = ProfileId::new();
+        let host = HostId::new();
+        let now = SystemTaskClock::new()?.now_ms()?;
+        let catalog = CatalogSnapshot {
+            revision: 1,
+            profiles: vec![ProfileRecord {
+                id: profile,
+                name: "upload profile".into(),
+                kind: ProfileKind::Ssh,
+                folder_id: None,
+                tags: BTreeSet::new(),
+                favorite: false,
+                terminal: TerminalOverrides::default(),
+            }],
+            ssh_connections: vec![SshConnectionRecord {
+                options: Default::default(),
+                profile_id: profile,
+                host: "example.test".into(),
+                port: 22,
+                username: "test".into(),
+                auth_method: SshAuthMethod::Password,
+                private_key_path: None,
+                certificate_path: None,
+                agent_backend: Default::default(),
+                agent_identity: None,
+                route: Default::default(),
+            }],
+            ..Default::default()
+        };
+        let hosts = HostCatalogSnapshot {
+            revision: 1,
+            catalog: HostCatalog {
+                hosts: vec![HostRecord {
+                    id: host,
+                    name: "upload-host".into(),
+                    address: "example.test".into(),
+                    port: 22,
+                    profile_id: profile,
+                    tags: BTreeSet::new(),
+                    labels: BTreeMap::new(),
+                    platform_hint: HostPlatformHint::Unknown,
+                }],
+                ..Default::default()
+            },
+        };
+        let targets = freeze_hosts(
+            &hosts,
+            &catalog,
+            HostSelection::Selector {
+                expression: "all".into(),
+            },
+            1,
+        )?;
+        let snapshot = BatchUploadSnapshot::new(
+            BatchUploadDefinition {
+                publication_policy: None,
+                name: "cleaned-upload".into(),
+                local_source: directory
+                    .path()
+                    .join("source.bin")
+                    .to_string_lossy()
+                    .into_owned(),
+                remote_destination: "/srv/file.bin".into(),
+                size: 4,
+                sha256: Sha256::digest(b"data").into(),
+                concurrency: 1,
+                queue_timeout_ms: 5_000,
+                connect_timeout_ms: 5_000,
+                transfer_timeout_ms: 5_000,
+            },
+            targets,
+            now,
+        )?;
+        let mut row = UploadTarget::initial(&snapshot, host);
+        row.revision = 5;
+        row.phase = UploadPhase::Unknown;
+        row.intent = UploadIntent::Cleanup;
+        row.temporary_owned = true;
+        row.temporary_cleaned = true;
+        row.verified = false;
+        row.committed = false;
+        row.reason = Some(UploadReason::Transport);
+        row.validate(&snapshot)?;
+        assert!(!row.can_resume());
+
+        let repository: Arc<dyn UploadRepository> = Arc::new(StaticUploadRepo {
+            snapshot: snapshot.clone(),
+            rows: Mutex::new(vec![row.clone()]),
+        });
+        let executor = Arc::new(CountingUploadExecutor::default());
+        let runner = BatchUploadRunner::new(
+            repository.clone(),
+            executor.clone(),
+            TaskResourceBudget::new(TaskResourceLimits::default())?,
+            Arc::new(SystemTaskClock::new()?),
+        );
+        let service = BatchUploadService(Arc::new(Inner {
+            repository,
+            runner,
+            active: Mutex::new(BTreeMap::new()),
+            recovery: Mutex::new(BTreeMap::new()),
+        }));
+        assert_eq!(
+            service.resume(snapshot.id, host, row.revision, true).await,
+            Err(UploadRepositoryError::Conflict)
+        );
+        assert_eq!(executor.0.load(Ordering::SeqCst), 0);
+        assert!(!service.is_active(snapshot.id)?);
+        Ok(())
     }
 }

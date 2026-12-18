@@ -476,3 +476,127 @@ async fn managed_peer_real_openssh_mfa_a_reuse_locked_vault_upload_and_metrics()
     f.counts(1);
     assert!(bridge.disconnect_confirmed().await);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn host_key_preview_and_confirm_respect_only_existing_and_prefer_existing_jump_reuse() {
+    use cshell_ipc::{ProfileOperation, ProfileRequest, ProfileStatus};
+
+    let endpoint = super::jump_leases::Endpoint::new().await;
+    let port = endpoint.verifier.target().1;
+    let f = Fixture::with_routes(None, Some(([127, 0, 0, 1], port).into()), None).await;
+    let mut target = a_record(&f).await;
+    target.port = port;
+    target.route = SshRoute::Jump {
+        profile_id: f.profile,
+    };
+    target.options = SshConnectionOptions {
+        jump_reuse_policy: JumpReusePolicy::OnlyExisting,
+        ..Default::default()
+    };
+    let b_only = save_b(&f, target.clone()).await;
+
+    let mut prefer_target = target;
+    prefer_target.options.jump_reuse_policy = JumpReusePolicy::PreferExisting;
+    let b_prefer = save_b(&f, prefer_target).await;
+
+    let profiles = f.service.profiles.as_ref().unwrap();
+    let revision = profiles.service.load().await.unwrap().snapshot().revision;
+
+    let make_profile_request = |operation: ProfileOperation,
+                                profile_id: ProfileId,
+                                fingerprint: String,
+                                token: Vec<u8>| {
+        let mut req = ProfileRequest::default();
+        req.operation = operation as i32;
+        req.expected_revision = revision;
+        req.credential_profile_id = profile_id.as_uuid().as_bytes().to_vec();
+        req.host_key_fingerprint = fingerprint;
+        req.host_key_token = token;
+        req
+    };
+
+    // 1) OnlyExisting with NO eligible A must fail without authenticating jump A.
+    let envelope::Payload::ProfileResponse(denied) = f
+        .call(envelope::Payload::ProfileRequest(make_profile_request(
+            ProfileOperation::PreviewHostKey,
+            b_only,
+            String::new(),
+            Vec::new(),
+        )))
+        .await
+    else {
+        panic!("profile response");
+    };
+    assert_eq!(denied.status, ProfileStatus::Unavailable as i32);
+    f.counts(0);
+
+    // 2) Connect A once, then lock the vault so any credential read on A would fail.
+    let source = f.create().await;
+    let a = f.service.ssh_sessions.get(id(&source)).unwrap();
+    f.counts(1);
+    profiles.vault.lock();
+
+    // 3) OnlyExisting WITH eligible A: both PreviewHostKey and ConfirmHostKey reuse A with 0 new auth.
+    let envelope::Payload::ProfileResponse(preview) = f
+        .call(envelope::Payload::ProfileRequest(make_profile_request(
+            ProfileOperation::PreviewHostKey,
+            b_only,
+            String::new(),
+            Vec::new(),
+        )))
+        .await
+    else {
+        panic!("preview response");
+    };
+    assert_eq!(
+        preview.status,
+        ProfileStatus::Ok as i32,
+        "{}",
+        preview.detail
+    );
+    let preview_data = preview.host_key_preview.unwrap();
+    f.counts(1);
+
+    // PreferExisting WITH eligible A also reuses A with 0 new auth.
+    let envelope::Payload::ProfileResponse(prefer_preview) = f
+        .call(envelope::Payload::ProfileRequest(make_profile_request(
+            ProfileOperation::PreviewHostKey,
+            b_prefer,
+            String::new(),
+            Vec::new(),
+        )))
+        .await
+    else {
+        panic!("prefer preview response");
+    };
+    assert_eq!(
+        prefer_preview.status,
+        ProfileStatus::Ok as i32,
+        "{}",
+        prefer_preview.detail
+    );
+    f.counts(1);
+
+    let envelope::Payload::ProfileResponse(confirmed) = f
+        .call(envelope::Payload::ProfileRequest(make_profile_request(
+            ProfileOperation::ConfirmHostKey,
+            b_only,
+            preview_data.fingerprint.clone(),
+            preview_data.token.clone(),
+        )))
+        .await
+    else {
+        panic!("confirm response");
+    };
+    assert_eq!(
+        confirmed.status,
+        ProfileStatus::Ok as i32,
+        "{}",
+        confirmed.detail
+    );
+    f.counts(1);
+
+    // Original jump session A must still be live and responsive after scanning B.
+    echo(&a, "a-alive-after-scan").await;
+    f.close(a.id()).await;
+}

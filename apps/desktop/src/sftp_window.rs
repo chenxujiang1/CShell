@@ -12,6 +12,7 @@ pub(super) struct SftpWindow {
     context: egui::Context,
     state: egui_winit::State,
     renderer: Option<WindowRenderer>,
+    renderer_recovery: RendererRecoveryState,
     repaint: Option<Instant>,
     renderer_retry: Instant,
     upload_fonts: bool,
@@ -78,6 +79,8 @@ impl SftpWindow {
             state.init_accesskit(event_loop, &window, proxy.clone());
         }
         let renderer = initialize_renderer(window.clone(), false)?;
+        let mut renderer_recovery = RendererRecoveryState::default();
+        renderer_recovery.note_ready(Instant::now());
         window.set_maximized(placement.maximized);
         window.set_visible(true);
         window.request_redraw();
@@ -87,6 +90,7 @@ impl SftpWindow {
             context,
             state,
             renderer: Some(renderer),
+            renderer_recovery,
             repaint: None,
             renderer_retry: Instant::now(),
             upload_fonts: false,
@@ -134,13 +138,18 @@ impl SftpWindow {
         }
         if self.renderer.is_none() && now >= self.renderer_retry {
             self.renderer_retry = now + Duration::from_secs(2);
-            match initialize_renderer(self.window.clone(), true) {
+            let prefer_software = self.renderer_recovery.prefer_software(false);
+            match initialize_renderer(self.window.clone(), prefer_software) {
                 Ok(renderer) => {
+                    self.renderer_recovery.note_ready(now);
                     self.renderer = Some(renderer);
                     self.upload_fonts = true;
                     self.window.request_redraw();
                 }
-                Err(error) => tracing::warn!(%error, "SFTP renderer recovery failed"),
+                Err(error) => {
+                    self.renderer_recovery.note_recovery_init_failure();
+                    tracing::warn!(%error, "SFTP renderer recovery failed");
+                }
             }
         }
         if self.repaint.is_some_and(|deadline| now >= deadline) {
@@ -189,7 +198,7 @@ impl SftpWindow {
             }
             WindowEvent::RedrawRequested => {
                 let size = self.window.inner_size();
-                if size.width == 0 || size.height == 0 {
+                if size.width == 0 || size.height == 0 || self.window.is_minimized() == Some(true) {
                     return None;
                 }
                 let input = self.state.take_egui_input(&self.window);
@@ -245,6 +254,7 @@ impl SftpWindow {
                         Err(error) => {
                             tracing::warn!(%error, "SFTP window render failed; recovering");
                             self.renderer = None;
+                            self.renderer_recovery.note_failure(Instant::now());
                             self.renderer_retry = Instant::now() + Duration::from_secs(2);
                         }
                     }

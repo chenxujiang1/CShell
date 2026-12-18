@@ -34,6 +34,7 @@ pub struct ProfileIpcService {
     pub(crate) packages: Mutex<crate::credential_package::PackageLeases>,
     pub(crate) package_derivations: std::sync::Arc<tokio::sync::Semaphore>,
     pending_host_keys: Mutex<HashMap<[u8; 16], PendingHostKey>>,
+    ssh_sessions: Mutex<Option<std::sync::Weak<crate::SshSessionRegistry>>>,
 }
 
 struct PendingHostKey {
@@ -101,7 +102,26 @@ impl ProfileIpcService {
             packages: Mutex::new(crate::credential_package::PackageLeases::default()),
             package_derivations: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
             pending_host_keys: Mutex::new(HashMap::new()),
+            ssh_sessions: Mutex::new(None),
         }
+    }
+
+    pub(crate) fn bind_ssh_sessions(
+        &self,
+        ssh_sessions: std::sync::Weak<crate::SshSessionRegistry>,
+    ) {
+        *self
+            .ssh_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ssh_sessions);
+    }
+
+    fn ssh_sessions(&self) -> Option<std::sync::Arc<crate::SshSessionRegistry>> {
+        self.ssh_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
     }
 
     /// Own this guard for the lifetime of the production daemon. Test services do
@@ -168,7 +188,7 @@ impl ProfileIpcService {
         };
         self.vault
             .ensure_owned()
-            .map_err(|_| "credential storage is owned by another daemon")?;
+            .map_err(crate::vault_control::VaultController::ownership_error_message)?;
         let _gate = self.catalog_mutation.lock().await;
         let snapshot = self
             .service
@@ -688,9 +708,18 @@ impl ProfileIpcService {
                         "host already has a known_hosts entry; first-key import is blocked".into(),
                     ));
                 }
-                let scanned = crate::ssh_route::scan_profile(&plan, &path, &self.vault)
-                    .await
-                    .map_err(|error| (ProfileStatus::Unavailable, error))?;
+                let ssh_sessions = self.ssh_sessions();
+                if let Some(sessions) = &ssh_sessions {
+                    sessions.refresh_jump_sources();
+                }
+                let scanned = crate::ssh_route::scan_profile(
+                    &plan,
+                    &path,
+                    &self.vault,
+                    ssh_sessions.as_ref().map(|sessions| &sessions.jump_reuse),
+                )
+                .await
+                .map_err(|error| (ProfileStatus::Unavailable, error))?;
                 let replacement = if replacing {
                     if verifier.has_authority_entries()
                         || verifier
@@ -791,9 +820,18 @@ impl ProfileIpcService {
                     ));
                 }
                 let path = self.known_hosts_path()?;
-                let scanned = crate::ssh_route::scan_profile(&plan, &path, &self.vault)
-                    .await
-                    .map_err(|error| (ProfileStatus::Unavailable, error))?;
+                let ssh_sessions = self.ssh_sessions();
+                if let Some(sessions) = &ssh_sessions {
+                    sessions.refresh_jump_sources();
+                }
+                let scanned = crate::ssh_route::scan_profile(
+                    &plan,
+                    &path,
+                    &self.vault,
+                    ssh_sessions.as_ref().map(|sessions| &sessions.jump_reuse),
+                )
+                .await
+                .map_err(|error| (ProfileStatus::Unavailable, error))?;
                 if scanned.public_key_line != pending.public_key_line
                     || scanned.fingerprint != pending.fingerprint
                 {

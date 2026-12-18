@@ -15,7 +15,7 @@ use cshell_output_store::{
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, TryLockError};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -43,13 +43,22 @@ pub enum SessionRegistryError {
 }
 
 #[derive(Debug)]
+struct ManagedLocalLifecycle {
+    session: LocalTerminalSession,
+    exit: Option<LocalSessionExit>,
+}
+
+#[derive(Debug)]
 struct ManagedLocalSession {
     title: String,
     profile_id: Option<ProfileId>,
+    local_program: String,
+    local_wsl_distro: Option<String>,
     launch_detail: Option<String>,
     close_policy: cshell_domain::LocalClosePolicy,
-    session: LocalTerminalSession,
-    exit: Option<LocalSessionExit>,
+    handle: LocalTerminalHandle,
+    line_index: cshell_output_store::JournalLineIndex,
+    lifecycle: Mutex<ManagedLocalLifecycle>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -57,6 +66,8 @@ pub struct LocalSessionInfo {
     pub session_id: SessionId,
     pub title: String,
     pub profile_id: Option<ProfileId>,
+    pub local_program: String,
+    pub local_wsl_distro: Option<String>,
     pub launch_detail: Option<String>,
     pub running: bool,
     pub generation: u64,
@@ -117,7 +128,7 @@ pub struct LocalSessionRegistry {
     ingress_capacity: usize,
     #[cfg(unix)]
     guardian_executable: Option<PathBuf>,
-    sessions: RwLock<BTreeMap<SessionId, Arc<Mutex<ManagedLocalSession>>>>,
+    sessions: RwLock<BTreeMap<SessionId, Arc<ManagedLocalSession>>>,
 }
 
 impl LocalSessionRegistry {
@@ -240,18 +251,27 @@ impl LocalSessionRegistry {
             guardian,
             logging,
         )?;
+        let handle = session.handle();
+        let line_index = session.line_index();
         let attachment = LocalSessionAttachment {
             session_id,
-            handle: session.handle(),
+            handle: handle.clone(),
         };
-        let managed = Arc::new(Mutex::new(ManagedLocalSession {
+        let (local_program, local_wsl_distro) = capture_local_launch_metadata(profile);
+        let managed = Arc::new(ManagedLocalSession {
             title: profile.name.clone(),
             profile_id,
+            local_program,
+            local_wsl_distro,
             launch_detail,
             close_policy,
-            session,
-            exit: None,
-        }));
+            handle,
+            line_index,
+            lifecycle: Mutex::new(ManagedLocalLifecycle {
+                session,
+                exit: None,
+            }),
+        });
         self.sessions
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -259,14 +279,23 @@ impl LocalSessionRegistry {
         Ok(attachment)
     }
 
+    pub fn spawn_local_info(
+        &self,
+        profile: &LocalProfile,
+        rows: u32,
+        cols: u32,
+    ) -> Result<LocalSessionInfo, SessionRegistryError> {
+        let size = validated_terminal_size(rows, cols)?;
+        let attachment = self.spawn_local(profile, size)?;
+        self.session_info(attachment.session_id())
+    }
+
     pub fn spawn_platform_default(
         &self,
         rows: u32,
         cols: u32,
     ) -> Result<LocalSessionInfo, SessionRegistryError> {
-        let size = validated_terminal_size(rows, cols)?;
-        let attachment = self.spawn_local(&LocalProfile::platform_default(), size)?;
-        self.session_info(attachment.session_id())
+        self.spawn_local_info(&LocalProfile::platform_default(), rows, cols)
     }
 
     pub fn attach(
@@ -274,12 +303,10 @@ impl LocalSessionRegistry {
         session_id: SessionId,
     ) -> Result<LocalSessionAttachment, SessionRegistryError> {
         let managed = self.lookup(session_id)?;
-        let handle = managed
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .session
-            .handle();
-        Ok(LocalSessionAttachment { session_id, handle })
+        Ok(LocalSessionAttachment {
+            session_id,
+            handle: managed.handle.clone(),
+        })
     }
 
     /// Resolves an IPC recovery request to the latest complete frame.
@@ -315,12 +342,15 @@ impl LocalSessionRegistry {
     ) -> Result<JournalStyledLogPage, SessionRegistryError> {
         request.validate()?;
         let session_id = Self::parse_session_id(&request.session_id)?;
-        let index = self
-            .lookup(session_id)?
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .session
-            .line_index();
+        let index = self.journal_index(session_id)?;
+        Self::fulfill_log_page_request_for_index(&index, request)
+    }
+
+    pub fn fulfill_log_page_request_for_index(
+        index: &cshell_output_store::JournalLineIndex,
+        request: &LogPageRequest,
+    ) -> Result<JournalStyledLogPage, SessionRegistryError> {
+        request.validate()?;
         index
             .read_styled_page(
                 request.anchor_line_id,
@@ -334,12 +364,7 @@ impl LocalSessionRegistry {
         &self,
         session_id: SessionId,
     ) -> Result<cshell_output_store::JournalLineIndex, SessionRegistryError> {
-        Ok(self
-            .lookup(session_id)?
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .session
-            .line_index())
+        Ok(self.lookup(session_id)?.line_index.clone())
     }
 
     pub fn fulfill_history_search_request(
@@ -348,12 +373,15 @@ impl LocalSessionRegistry {
     ) -> Result<HistorySearchResult, SessionRegistryError> {
         request.validate()?;
         let session_id = Self::parse_session_id(&request.session_id)?;
-        let index = self
-            .lookup(session_id)?
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .session
-            .line_index();
+        let index = self.journal_index(session_id)?;
+        Self::fulfill_history_search_request_for_index(&index, request)
+    }
+
+    pub fn fulfill_history_search_request_for_index(
+        index: &cshell_output_store::JournalLineIndex,
+        request: &IpcHistorySearchRequest,
+    ) -> Result<HistorySearchResult, SessionRegistryError> {
+        request.validate()?;
         let direction = match IpcHistorySearchDirection::try_from(request.direction)
             .map_err(|_| HistorySearchCodecError::UnknownDirection)?
         {
@@ -390,13 +418,14 @@ impl LocalSessionRegistry {
         session_id: SessionId,
     ) -> Result<Option<LocalSessionExit>, SessionRegistryError> {
         let managed = self.lookup(session_id)?;
-        let mut managed = managed
+        let mut lifecycle = managed
+            .lifecycle
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if managed.exit.is_none() {
-            managed.exit = managed.session.try_wait()?;
+        if lifecycle.exit.is_none() {
+            lifecycle.exit = lifecycle.session.try_wait()?;
         }
-        Ok(managed.exit.clone())
+        Ok(lifecycle.exit.clone())
     }
 
     /// Observes every registered child without holding the registry lock while
@@ -411,14 +440,26 @@ impl LocalSessionRegistry {
             .collect();
         let mut exits = Vec::new();
         for (session_id, managed) in entries {
-            let mut managed = managed
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if managed.exit.is_none()
-                && let Some(exit) = managed.session.try_wait()?
-            {
-                managed.exit = Some(exit.clone());
-                exits.push((session_id, exit));
+            let mut lifecycle = match managed.lifecycle.try_lock() {
+                Ok(guard) => guard,
+                Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+                Err(TryLockError::WouldBlock) => continue,
+            };
+            if lifecycle.exit.is_none() {
+                match lifecycle.session.try_wait() {
+                    Ok(Some(exit)) => {
+                        lifecycle.exit = Some(exit.clone());
+                        exits.push((session_id, exit));
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::warn!(
+                            %session_id,
+                            ?error,
+                            "local session exit poll failed; isolating session error from daemon monitor"
+                        );
+                    }
+                }
             }
         }
         Ok(exits)
@@ -427,11 +468,7 @@ impl LocalSessionRegistry {
     /// Only an explicit view-close request applies this policy. Client disconnects
     /// and crashes never terminate a terminal.
     pub fn close_view(&self, session_id: SessionId) -> Result<(), SessionRegistryError> {
-        let policy = self
-            .lookup(session_id)?
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .close_policy;
+        let policy = self.lookup(session_id)?.close_policy;
         if policy == cshell_domain::LocalClosePolicy::TerminateOnViewClose {
             self.close(session_id)?;
         }
@@ -449,16 +486,17 @@ impl LocalSessionRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&session_id)
             .ok_or(SessionRegistryError::UnknownSession(session_id))?;
-        let mut managed = managed
+        let mut lifecycle = managed
+            .lifecycle
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if managed.exit.is_none() {
-            managed.exit = managed.session.try_wait()?;
+        if lifecycle.exit.is_none() {
+            lifecycle.exit = lifecycle.session.try_wait()?;
         }
-        if managed.exit.is_none() {
-            managed.session.kill()?;
+        if lifecycle.exit.is_none() {
+            lifecycle.session.kill()?;
         }
-        Ok(managed.exit.clone())
+        Ok(lifecycle.exit.clone())
     }
 
     pub fn list(&self) -> Result<Vec<LocalSessionInfo>, SessionRegistryError> {
@@ -472,13 +510,25 @@ impl LocalSessionRegistry {
         entries
             .into_iter()
             .map(|(session_id, managed)| {
-                let mut managed = managed
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if managed.exit.is_none() {
-                    managed.exit = managed.session.try_wait()?;
-                }
-                Ok(Self::managed_info(session_id, &managed))
+                let running = match managed.lifecycle.try_lock() {
+                    Ok(mut lifecycle) => {
+                        if lifecycle.exit.is_none() {
+                            lifecycle.exit = lifecycle.session.try_wait()?;
+                        }
+                        lifecycle.exit.is_none()
+                    }
+                    Err(TryLockError::Poisoned(poisoned)) => {
+                        let mut lifecycle = poisoned.into_inner();
+                        if lifecycle.exit.is_none() {
+                            lifecycle.exit = lifecycle.session.try_wait()?;
+                        }
+                        lifecycle.exit.is_none()
+                    }
+                    // Do not stall SessionListRequest across all tabs while one
+                    // local session is performing blocking ConPTY teardown.
+                    Err(TryLockError::WouldBlock) => !managed.handle.is_closed(),
+                };
+                Ok(Self::managed_info(session_id, &managed, running))
             })
             .collect()
     }
@@ -488,13 +538,23 @@ impl LocalSessionRegistry {
         session_id: SessionId,
     ) -> Result<LocalSessionInfo, SessionRegistryError> {
         let managed = self.lookup(session_id)?;
-        let mut managed = managed
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if managed.exit.is_none() {
-            managed.exit = managed.session.try_wait()?;
-        }
-        Ok(Self::managed_info(session_id, &managed))
+        let running = match managed.lifecycle.try_lock() {
+            Ok(mut lifecycle) => {
+                if lifecycle.exit.is_none() {
+                    lifecycle.exit = lifecycle.session.try_wait()?;
+                }
+                lifecycle.exit.is_none()
+            }
+            Err(TryLockError::Poisoned(poisoned)) => {
+                let mut lifecycle = poisoned.into_inner();
+                if lifecycle.exit.is_none() {
+                    lifecycle.exit = lifecycle.session.try_wait()?;
+                }
+                lifecycle.exit.is_none()
+            }
+            Err(TryLockError::WouldBlock) => !managed.handle.is_closed(),
+        };
+        Ok(Self::managed_info(session_id, &managed, running))
     }
 
     #[must_use]
@@ -536,7 +596,7 @@ impl LocalSessionRegistry {
     fn lookup(
         &self,
         session_id: SessionId,
-    ) -> Result<Arc<Mutex<ManagedLocalSession>>, SessionRegistryError> {
+    ) -> Result<Arc<ManagedLocalSession>, SessionRegistryError> {
         self.sessions
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -560,20 +620,34 @@ impl LocalSessionRegistry {
         Ok(SessionId::from_bytes(bytes))
     }
 
-    fn managed_info(session_id: SessionId, managed: &ManagedLocalSession) -> LocalSessionInfo {
+    fn managed_info(
+        session_id: SessionId,
+        managed: &ManagedLocalSession,
+        running: bool,
+    ) -> LocalSessionInfo {
         LocalSessionInfo {
             session_id,
             title: managed.title.clone(),
             profile_id: managed.profile_id,
+            local_program: managed.local_program.clone(),
+            local_wsl_distro: managed.local_wsl_distro.clone(),
             launch_detail: managed.launch_detail.clone(),
-            running: managed.exit.is_none(),
+            running,
             generation: managed
-                .session
+                .handle
                 .snapshots()
                 .latest()
                 .map_or(0, |snapshot| snapshot.generation),
         }
     }
+}
+
+fn capture_local_launch_metadata(profile: &LocalProfile) -> (String, Option<String>) {
+    let program = profile.program.to_string_lossy().into_owned();
+    let wsl_distro = cshell_domain::is_wsl_program(&program, cfg!(windows))
+        .then(|| cshell_domain::extract_wsl_distro_from_args(&profile.args))
+        .flatten();
+    (program, wsl_distro)
 }
 
 fn validated_terminal_size(rows: u32, cols: u32) -> Result<TerminalSize, SessionRegistryError> {
@@ -771,5 +845,79 @@ mod tests {
             registry.fulfill_snapshot_request(&request),
             Err(SessionRegistryError::InvalidSessionIdLength(15))
         ));
+    }
+
+    #[test]
+    fn capture_local_launch_metadata_extracts_wsl_distro_only_for_wsl_programs() {
+        let wsl_profile = cshell_local::LocalProfile {
+            name: "Dev WSL".into(),
+            program: std::path::PathBuf::from(r"C:\Windows\System32\wsl.exe"),
+            args: vec![
+                "-u".into(),
+                "dev".into(),
+                "-d".into(),
+                "Ubuntu-24.04".into(),
+                "--".into(),
+                "sh".into(),
+                "-d".into(),
+                "Debian".into(),
+            ],
+            cwd_policy: cshell_local::WorkingDirectoryPolicy::Home,
+            env_overrides: std::collections::BTreeMap::new(),
+        };
+        assert_eq!(
+            super::capture_local_launch_metadata(&wsl_profile),
+            (
+                r"C:\Windows\System32\wsl.exe".to_owned(),
+                Some("Ubuntu-24.04".to_owned()),
+            )
+        );
+
+        let non_wsl_profile = cshell_local::LocalProfile {
+            name: "Custom Tool".into(),
+            program: std::path::PathBuf::from("/usr/bin/env"),
+            args: vec!["-d".into(), "NotADistro".into()],
+            cwd_policy: cshell_local::WorkingDirectoryPolicy::Home,
+            env_overrides: std::collections::BTreeMap::new(),
+        };
+        assert_eq!(
+            super::capture_local_launch_metadata(&non_wsl_profile),
+            ("/usr/bin/env".to_owned(), None)
+        );
+    }
+
+    #[test]
+    fn list_and_attach_do_not_block_while_session_lifecycle_lock_is_held() {
+        let directory = tempfile::tempdir().unwrap();
+        let registry = LocalSessionRegistry::new(directory.path(), 8).unwrap();
+        let attachment = registry
+            .spawn_local(
+                &LocalProfile::platform_default(),
+                TerminalSize::cells(24, 80),
+            )
+            .unwrap();
+        let session_id = attachment.session_id();
+        let managed = registry.lookup(session_id).unwrap();
+
+        // Hold the lifecycle mutex to simulate a slow/blocking ConPTY teardown.
+        let _guard = managed.lifecycle.lock().unwrap();
+
+        let listed = registry.list().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].session_id, session_id);
+        assert!(listed[0].running);
+
+        let info = registry.session_info(session_id).unwrap();
+        assert_eq!(info.session_id, session_id);
+        assert!(info.running);
+
+        let reattached = registry.attach(session_id).unwrap();
+        assert_eq!(reattached.session_id(), session_id);
+
+        let exits = registry.poll_exits().unwrap();
+        assert!(exits.is_empty());
+
+        drop(_guard);
+        let _ = registry.close(session_id).unwrap();
     }
 }

@@ -300,8 +300,23 @@ pub(crate) fn write_record_at_tail(
     mut failure: Option<&mut usize>,
     fail_rollback: bool,
 ) -> Result<(), JournalError> {
-    let write_result = write_all_maybe_fault(file, header, failure.as_deref_mut())
-        .and_then(|()| write_all_maybe_fault(file, payload, failure));
+    let write_result = if failure.is_none() {
+        let total = header.len().saturating_add(payload.len());
+        if total <= 4096 {
+            let mut combined = [0_u8; 4096];
+            combined[..header.len()].copy_from_slice(header);
+            combined[header.len()..total].copy_from_slice(payload);
+            file.write_all(&combined[..total])
+        } else {
+            let mut combined = Vec::with_capacity(total);
+            combined.extend_from_slice(header);
+            combined.extend_from_slice(payload);
+            file.write_all(&combined)
+        }
+    } else {
+        write_all_maybe_fault(file, header, failure.as_deref_mut())
+            .and_then(|()| write_all_maybe_fault(file, payload, failure))
+    };
     if let Err(write_error) = write_result {
         let rollback_result = if fail_rollback {
             Err(io::Error::new(

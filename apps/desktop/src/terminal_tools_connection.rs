@@ -52,20 +52,27 @@ impl Connection {
                 match command{
                     Command::Request(request,epoch,explicit)=>{
                         let mutation=matches!(Op::try_from(request.operation),Ok(Op::Save|Op::Arm));
+                        let background_poll=!explicit&&request.operation==Op::Poll as i32;
                         let result=tokio::select!{biased;_=stopped.changed()=>break,r=query(&config,&request)=>r};
-                        let mut view=shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);view.busy=false;view.generation=view.generation.wrapping_add(1);
+                        let mut view=shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);view.busy=false;
+                        let mut changed=!background_poll;
                         match result{
                             Ok(TerminalToolsReply::View(catalog))=>{
-                                if view.catalog.as_ref().is_some_and(|old|old.catalog.revision>catalog.catalog.revision){view.error=Some("配置版本回退，请重新读取".into());view.writable=false;}
-                                else{if request.operation==Op::Save as i32{view.saved=Some(Arc::new(catalog.catalog.clone()));}view.catalog=Some(Arc::new(catalog));view.error=None;view.status="已读取终端工具状态".into();if explicit&&request.operation==Op::Get as i32{view.writable=true;}
+                                if view.catalog.as_ref().is_some_and(|old|old.catalog.revision>catalog.catalog.revision){view.error=Some("配置版本回退，请重新读取".into());view.writable=false;changed=true;}
+                                else{
+                                    if view.catalog.as_deref()!=Some(&catalog)||view.error.is_some()||view.status!="已读取终端工具状态"{changed=true;}
+                                    if request.operation==Op::Save as i32{view.saved=Some(Arc::new(catalog.catalog.clone()));}
+                                    if changed||view.catalog.is_none(){view.catalog=Some(Arc::new(catalog));}
+                                    view.error=None;view.status="已读取终端工具状态".into();if explicit&&request.operation==Op::Get as i32{view.writable=true;changed=true;}
 if request.operation==Op::Save as i32{view.imported=None;}}
                             },
-                            Ok(TerminalToolsReply::Shell(data))=>{view.shell=Some(data);view.shell_epoch=epoch;view.error=None;},
-                            Ok(TerminalToolsReply::Resources(_))=>{view.error=Some("资源回复应通过资源面板读取".into());},
-                            Ok(TerminalToolsReply::Raw(raw))=>{view.raw=Some(Arc::new(raw));view.raw_epoch=epoch;view.error=None;},
-                            Err(error)=>{view.error=Some(error);if mutation{view.writable=false;}
-if request.operation==Op::RawJournal as i32{view.raw=None;}}
+                            Ok(TerminalToolsReply::Shell(data))=>{view.shell=Some(data);view.shell_epoch=epoch;view.error=None;changed=true;},
+                            Ok(TerminalToolsReply::Resources(_))=>{view.error=Some("资源回复应通过资源面板读取".into());changed=true;},
+                            Ok(TerminalToolsReply::Raw(raw))=>{view.raw=Some(Arc::new(raw));view.raw_epoch=epoch;view.error=None;changed=true;},
+                            Err(error)=>{if view.error.as_deref()!=Some(error.as_str()){changed=true;}view.error=Some(error);if mutation{view.writable=false;changed=true;}
+if request.operation==Op::RawJournal as i32{view.raw=None;changed=true;}}
                         }
+                        if changed{view.generation=view.generation.wrapping_add(1);}
                     },
                     Command::Import(path,epoch)=>{
                         let result=tokio::task::spawn_blocking(move||crate::terminal_tools_panel::read_highlight_file(&path)).await.unwrap_or(Err("高亮导入线程失败".into()));

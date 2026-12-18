@@ -83,10 +83,9 @@ impl ProfileBatchService {
             return Err(invalid("noncanonical or oversized batch request"));
         }
         let access = profiles.ok_or_else(|| unavailable("profile authority unavailable"))?;
-        access
-            .vault
-            .ensure_owned()
-            .map_err(|_| unavailable("credential storage is owned by another daemon"))?;
+        access.vault.ensure_owned().map_err(|error| {
+            unavailable(crate::vault_control::VaultController::ownership_error_message(error))
+        })?;
         // All batch writers share the Profile mutation lock and the repository's
         // existing transaction/CAS. Pending lock is never held across an await.
         let _mutation = access.catalog_mutation.lock().await;
@@ -222,10 +221,11 @@ impl ProfileBatchService {
                 if plan != expected {
                     return Err(conflict());
                 }
-                access
-                    .vault
-                    .ensure_owned()
-                    .map_err(|_| unavailable("credential storage is owned by another daemon"))?;
+                access.vault.ensure_owned().map_err(|error| {
+                    unavailable(
+                        crate::vault_control::VaultController::ownership_error_message(error),
+                    )
+                })?;
                 access
                     .service
                     .apply_batch(request.expected_revision, &changes)

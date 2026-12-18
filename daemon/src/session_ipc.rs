@@ -45,6 +45,7 @@ pub enum SessionIpcError {
 #[derive(Clone, Debug)]
 pub struct SessionIpcService {
     registry: Arc<LocalSessionRegistry>,
+    log_queries: Arc<tokio::sync::Semaphore>,
     pub(crate) profiles: Option<Arc<ProfileIpcService>>,
     tasks: Option<crate::TaskIpcService>,
     pub(crate) ssh_sessions: Arc<SshSessionRegistry>,
@@ -125,6 +126,7 @@ impl SessionIpcService {
     pub fn new(registry: Arc<LocalSessionRegistry>) -> Self {
         Self {
             registry,
+            log_queries: Arc::new(tokio::sync::Semaphore::new(8)),
             profiles: None,
             tasks: None,
             clipboard_policy_gate: Arc::new(tokio::sync::Mutex::new(())),
@@ -152,6 +154,7 @@ impl SessionIpcService {
             .vault
             .keyboard_auth
             .bind_profiles(Arc::downgrade(&profiles));
+        profiles.bind_ssh_sessions(Arc::downgrade(&self.ssh_sessions));
         self.profiles = Some(profiles);
         self
     }
@@ -1185,6 +1188,28 @@ impl SessionIpcService {
             });
         }
         if let Some(envelope::Payload::SessionCreateRequest(create)) = &request.payload
+            && create.local_shell_program.is_some()
+            && (create.profile_id.is_some()
+                || create.local_launch.is_some()
+                || create.source_ssh_session_id.is_some()
+                || create.jump_override.is_some())
+        {
+            return Ok(DispatchResult {
+                response: Envelope {
+                    request_id: request.request_id,
+                    payload: Some(envelope::Payload::SessionCreateResponse(
+                        SessionCreateResponse {
+                            session: None,
+                            detail: "直接启动已发现本地终端不能同时指定配置或跳板参数".into(),
+                            failure_code: SessionFailureCode::InvalidConfiguration as i32,
+                        },
+                    )),
+                    ..Default::default()
+                },
+                subscription: None,
+            });
+        }
+        if let Some(envelope::Payload::SessionCreateRequest(create)) = &request.payload
             && create.jump_override.is_some()
             && (create.profile_id.is_none()
                 || create.local_launch.is_some()
@@ -1352,6 +1377,43 @@ impl SessionIpcService {
                     subscription: None,
                 });
             }
+        }
+        if matches!(
+            request.payload.as_ref(),
+            Some(
+                envelope::Payload::SnapshotRequest(_)
+                    | envelope::Payload::SessionListRequest(_)
+                    | envelope::Payload::SessionCreateRequest(_)
+                    | envelope::Payload::SessionCloseRequest(_)
+                    | envelope::Payload::LogPageRequest(_)
+                    | envelope::Payload::HistorySearchRequest(_)
+                    | envelope::Payload::TerminalResizeRequest(_)
+            )
+        ) {
+            let permit = if matches!(
+                request.payload.as_ref(),
+                Some(
+                    envelope::Payload::LogPageRequest(_)
+                        | envelope::Payload::HistorySearchRequest(_)
+                )
+            ) {
+                Some(
+                    self.log_queries
+                        .clone()
+                        .acquire_owned()
+                        .await
+                        .map_err(|_| SessionIpcError::UnsupportedRequest)?,
+                )
+            } else {
+                None
+            };
+            let service = self.clone();
+            return tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                service.dispatch(request)
+            })
+            .await
+            .map_err(|_| SessionIpcError::UnsupportedRequest)?;
         }
         self.dispatch(request)
     }
@@ -1764,17 +1826,34 @@ impl SessionIpcService {
                 )
             }
             Some(envelope::Payload::SessionCreateRequest(request)) => {
-                let session = self
-                    .registry
-                    .spawn_platform_default(request.rows, request.cols)?;
-                (
-                    envelope::Payload::SessionCreateResponse(SessionCreateResponse {
+                let response = if let Some(program) = request.local_shell_program.as_deref() {
+                    if let Some(profile) = cshell_local::find_discovered_shell(program) {
+                        let session =
+                            self.registry
+                                .spawn_local_info(&profile, request.rows, request.cols)?;
+                        SessionCreateResponse {
+                            session: Some(SessionSummary::from(session)),
+                            detail: String::new(),
+                            failure_code: SessionFailureCode::None as i32,
+                        }
+                    } else {
+                        SessionCreateResponse {
+                            session: None,
+                            detail: "未找到已安装的本地终端，请刷新列表后重试".into(),
+                            failure_code: SessionFailureCode::InvalidConfiguration as i32,
+                        }
+                    }
+                } else {
+                    let session = self
+                        .registry
+                        .spawn_platform_default(request.rows, request.cols)?;
+                    SessionCreateResponse {
                         session: Some(SessionSummary::from(session)),
                         detail: String::new(),
                         failure_code: SessionFailureCode::None as i32,
-                    }),
-                    None,
-                )
+                    }
+                };
+                (envelope::Payload::SessionCreateResponse(response), None)
             }
             Some(envelope::Payload::SessionCloseRequest(request)) => {
                 let session_id = LocalSessionRegistry::parse_session_id(&request.session_id)?;
@@ -1788,7 +1867,15 @@ impl SessionIpcService {
             }
             Some(envelope::Payload::LogPageRequest(request)) => {
                 let session_id = request.session_id.clone();
-                let page = self.registry.fulfill_log_page_request(&request)?;
+                request.validate()?;
+                let id = LocalSessionRegistry::parse_session_id(&request.session_id)?;
+                let index = if let Ok(session) = self.ssh_sessions.get(id) {
+                    session.line_index()
+                } else {
+                    self.registry.journal_index(id)?
+                };
+                let page =
+                    LocalSessionRegistry::fulfill_log_page_request_for_index(&index, &request)?;
                 let rows = page
                     .rows
                     .into_iter()
@@ -1823,7 +1910,16 @@ impl SessionIpcService {
             }
             Some(envelope::Payload::HistorySearchRequest(request)) => {
                 let session_id = request.session_id.clone();
-                let result = self.registry.fulfill_history_search_request(&request)?;
+                request.validate()?;
+                let id = LocalSessionRegistry::parse_session_id(&request.session_id)?;
+                let index = if let Ok(session) = self.ssh_sessions.get(id) {
+                    session.line_index()
+                } else {
+                    self.registry.journal_index(id)?
+                };
+                let result = LocalSessionRegistry::fulfill_history_search_request_for_index(
+                    &index, &request,
+                )?;
                 let next_cursor = result.next_cursor;
                 let response = HistorySearchResult {
                     session_id,
@@ -2105,6 +2201,7 @@ fn ssh_control_status(error: &SshSessionError) -> TerminalControlStatus {
         SshSessionError::Backpressure => TerminalControlStatus::Backpressure,
         SshSessionError::Closed => TerminalControlStatus::SessionClosed,
         SshSessionError::Unknown(_) => TerminalControlStatus::UnknownSession,
+        SshSessionError::Input(_) => TerminalControlStatus::InvalidRequest,
         _ => TerminalControlStatus::Failed,
     }
 }
@@ -2113,6 +2210,7 @@ fn local_control_status(error: &LocalSessionError) -> TerminalControlStatus {
     match error {
         LocalSessionError::InputBackpressure => TerminalControlStatus::Backpressure,
         LocalSessionError::Closed => TerminalControlStatus::SessionClosed,
+        LocalSessionError::Input(_) => TerminalControlStatus::InvalidRequest,
         _ => TerminalControlStatus::Failed,
     }
 }
@@ -2141,6 +2239,10 @@ impl From<LocalSessionInfo> for SessionSummary {
         Self {
             can_duplicate_ssh_channel: false,
             ssh_target: None,
+            local_target: Some(cshell_ipc::SessionLocalTarget {
+                program: info.local_program,
+                wsl_distro: info.local_wsl_distro,
+            }),
             reconnecting: false,
             session_id: info.session_id.as_uuid().as_bytes().to_vec(),
             title: info.title,
@@ -3015,6 +3117,112 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn direct_discovered_local_shell_launch_enforces_whitelist_and_mutual_exclusion() {
+        let directory = tempfile::tempdir().unwrap();
+        let registry = Arc::new(LocalSessionRegistry::new(directory.path(), 32).unwrap());
+        let service = SessionIpcService::new(Arc::clone(&registry));
+        let shells = cshell_local::discover_shells();
+        let chosen = shells.last().unwrap();
+        let chosen_program = chosen.program.to_string_lossy().into_owned();
+
+        // 1) Reject unlisted executable paths without spawning anything.
+        let rejected = service
+            .dispatch_with_features(
+                Envelope {
+                    request_id: 1,
+                    deadline_unix_ms: 0,
+                    payload: Some(envelope::Payload::SessionCreateRequest(
+                        cshell_ipc::SessionCreateRequest {
+                            rows: 24,
+                            cols: 80,
+                            local_shell_program: Some("definitely-not-a-discovered-shell".into()),
+                            ..Default::default()
+                        },
+                    )),
+                },
+                cshell_ipc::features::SESSION_SERVICE_FEATURES,
+            )
+            .await
+            .unwrap();
+        let Some(envelope::Payload::SessionCreateResponse(rejected)) = rejected.response.payload
+        else {
+            panic!("expected create response");
+        };
+        assert!(rejected.session.is_none());
+        assert_eq!(
+            rejected.failure_code,
+            cshell_ipc::SessionFailureCode::InvalidConfiguration as i32
+        );
+        assert_eq!(registry.len(), 0);
+
+        // 2) Reject mutually exclusive combination with profile_id.
+        let conflict = service
+            .dispatch_with_features(
+                Envelope {
+                    request_id: 2,
+                    deadline_unix_ms: 0,
+                    payload: Some(envelope::Payload::SessionCreateRequest(
+                        cshell_ipc::SessionCreateRequest {
+                            rows: 24,
+                            cols: 80,
+                            profile_id: Some(
+                                cshell_domain::ProfileId::new()
+                                    .as_uuid()
+                                    .as_bytes()
+                                    .to_vec(),
+                            ),
+                            local_shell_program: Some(chosen_program.clone()),
+                            ..Default::default()
+                        },
+                    )),
+                },
+                cshell_ipc::features::SESSION_SERVICE_FEATURES,
+            )
+            .await
+            .unwrap();
+        let Some(envelope::Payload::SessionCreateResponse(conflict)) = conflict.response.payload
+        else {
+            panic!("expected create response");
+        };
+        assert!(conflict.session.is_none());
+        assert_eq!(
+            conflict.failure_code,
+            cshell_ipc::SessionFailureCode::InvalidConfiguration as i32
+        );
+        assert_eq!(registry.len(), 0);
+
+        // 3) Valid discovered shell spawns directly with the discovered shell's title.
+        let created = service
+            .dispatch_with_features(
+                Envelope {
+                    request_id: 3,
+                    deadline_unix_ms: 0,
+                    payload: Some(envelope::Payload::SessionCreateRequest(
+                        cshell_ipc::SessionCreateRequest {
+                            rows: 24,
+                            cols: 80,
+                            local_shell_program: Some(chosen_program),
+                            ..Default::default()
+                        },
+                    )),
+                },
+                cshell_ipc::features::SESSION_SERVICE_FEATURES,
+            )
+            .await
+            .unwrap();
+        let Some(envelope::Payload::SessionCreateResponse(created)) = created.response.payload
+        else {
+            panic!("expected create response");
+        };
+        let session = created.session.unwrap();
+        assert_eq!(session.title, chosen.name);
+        assert!(session.profile_id.is_none());
+        assert_eq!(registry.len(), 1);
+        let id = LocalSessionRegistry::parse_session_id(&session.session_id).unwrap();
+        registry.close(id).unwrap();
+    }
+
     #[test]
     fn control_plane_creates_lists_and_closes_a_local_session() {
         let directory = tempfile::tempdir().unwrap();
@@ -3045,6 +3253,7 @@ mod tests {
                         connection_diagnostics: false,
                         source_ssh_session_id: None,
                         local_launch: None,
+                        local_shell_program: None,
                         rows: 24,
                         cols: 80,
                         profile_id: None,

@@ -51,8 +51,262 @@ pub(super) fn tooltip(
     text
 }
 
+pub(super) fn local_shell_selection_supported(model: &WorkbenchViewModel) -> bool {
+    model.discovered_local_shell_supported != Some(false)
+}
+
+pub(super) fn preferred_local_shell_label(model: &WorkbenchViewModel) -> &str {
+    if !local_shell_selection_supported(model) {
+        return "默认本地终端";
+    }
+    model
+        .preferred_local_shell
+        .as_deref()
+        .and_then(|program| {
+            model
+                .local_shells
+                .iter()
+                .find(|shell| shell.program == program)
+                .map(|shell| shell.name.as_str())
+        })
+        .or_else(|| model.local_shells.first().map(|shell| shell.name.as_str()))
+        .unwrap_or("默认本地终端")
+}
+
+pub(super) fn local_shell_menu_body(
+    ui: &mut egui::Ui,
+    model: &mut WorkbenchViewModel,
+    group_id: Option<TabGroupId>,
+) {
+    crate::form::menu_body(ui, |ui| {
+        let direct_supported = local_shell_selection_supported(model);
+        if model.local_shells.is_empty() || !direct_supported {
+            action(
+                ui,
+                model,
+                "默认本地终端",
+                group_id.map_or(
+                    WorkbenchMenuCommand::NewWorkspaceTab,
+                    WorkbenchMenuCommand::NewWorkspaceTabInGroup,
+                ),
+            );
+        }
+        if !model.local_shells.is_empty() {
+            if !direct_supported {
+                ui.separator();
+                ui.label(
+                    RichText::new("选择要打开的本地终端（需重启后台启用直开）")
+                        .size(11.0)
+                        .color(MUTED),
+                );
+            } else {
+                ui.label(
+                    RichText::new("选择要打开的本地终端")
+                        .size(11.0)
+                        .color(MUTED),
+                );
+            }
+            let shells = model.local_shells.clone();
+            let preferred = direct_supported.then(|| {
+                model
+                    .preferred_local_shell
+                    .as_deref()
+                    .or_else(|| shells.first().map(|shell| shell.program.as_str()))
+            });
+            for (index, shell) in shells.iter().enumerate() {
+                let selected = preferred.flatten() == Some(shell.program.as_str());
+                let label = if selected {
+                    format!("✓ {}（默认）", shell.name)
+                } else {
+                    shell.name.clone()
+                };
+                if ui
+                    .add_enabled(direct_supported, egui::Button::new(label))
+                    .on_hover_text(format!(
+                        "{}\n点击直接打开，并记住为双击空白处与「新终端」的默认终端",
+                        shell.program
+                    ))
+                    .on_disabled_hover_text(
+                        "当前后台服务版本不支持直接选择终端类型，请重启后台服务，或先新建并保存本地配置。",
+                    )
+                    .clicked()
+                {
+                    model.menu_command = Some(group_id.map_or(
+                        WorkbenchMenuCommand::OpenLocalShellIndex(index),
+                        |group| WorkbenchMenuCommand::OpenLocalShellInGroup(index, group),
+                    ));
+                    ui.close();
+                }
+            }
+        }
+        let saved_local: Vec<_> = model
+            .saved_ssh_profiles
+            .iter()
+            .filter(|profile| profile.kind == ProfileKind::Local)
+            .cloned()
+            .collect();
+        if !saved_local.is_empty() {
+            ui.separator();
+            ui.label(RichText::new("已保存本地配置").size(11.0).color(MUTED));
+            for profile in saved_local {
+                if ui
+                    .button(&profile.name)
+                    .on_hover_text(format!("{}\n使用已保存配置打开", profile.target))
+                    .clicked()
+                {
+                    model.menu_command = Some(group_id.map_or(
+                        WorkbenchMenuCommand::OpenSavedProfile(profile.id),
+                        |group| WorkbenchMenuCommand::OpenSavedProfileInGroup(profile.id, group),
+                    ));
+                    ui.close();
+                }
+            }
+        }
+        ui.separator();
+        action(
+            ui,
+            model,
+            "新建本地终端配置…",
+            WorkbenchMenuCommand::NewLocalProfile,
+        );
+        action(
+            ui,
+            model,
+            "刷新终端列表",
+            WorkbenchMenuCommand::RefreshLocalShells,
+        );
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_local_shell_split_button(
+    ui: &mut egui::Ui,
+    model: &mut WorkbenchViewModel,
+    enabled: bool,
+    visible_label: Option<&str>,
+    accessible_label: &str,
+    left_width: f32,
+    picker_width: f32,
+    group_id: Option<TabGroupId>,
+    new_command: WorkbenchMenuCommand,
+) {
+    let preferred_label = preferred_local_shell_label(model).to_owned();
+    let left_corners = egui::CornerRadius {
+        nw: 4,
+        sw: 4,
+        ne: 0,
+        se: 0,
+    };
+    let right_corners = egui::CornerRadius {
+        nw: 0,
+        sw: 0,
+        ne: 4,
+        se: 4,
+    };
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let left_response = ui
+            .scope(|ui| {
+                ui.spacing_mut().button_padding = egui::vec2(0.0, 0.0);
+                ui.visuals_mut().widgets.inactive.weak_bg_fill = theme::RAISED;
+                ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(1.0, LINE);
+                ui.visuals_mut().widgets.inactive.corner_radius = left_corners;
+                ui.visuals_mut().widgets.hovered.corner_radius = left_corners;
+                ui.visuals_mut().widgets.active.corner_radius = left_corners;
+                let response = ui.add_enabled(
+                    enabled,
+                    egui::Button::new("")
+                        .stroke(Stroke::new(1.0, LINE))
+                        .corner_radius(left_corners)
+                        .min_size(egui::vec2(left_width, 28.0)),
+                );
+                let rect = response.rect;
+                let fg = if enabled { INK } else { MUTED };
+                if let Some(label) = visible_label {
+                    let icon_center = egui::pos2(rect.min.x + 14.0, rect.center().y);
+                    paint_icon(ui.painter(), icon_center, Icon::Terminal, fg);
+                    let galley = ui.painter().layout_no_wrap(
+                        label.to_owned(),
+                        FontId::proportional(12.5),
+                        fg,
+                    );
+                    let text_pos = egui::pos2(
+                        rect.min.x + 27.0,
+                        rect.center().y - galley.size().y * 0.5,
+                    );
+                    ui.painter().galley(text_pos, galley, fg);
+                } else {
+                    paint_icon(ui.painter(), rect.center(), Icon::TerminalAdd, fg);
+                }
+                response.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::WidgetType::Button,
+                        enabled,
+                        accessible_label,
+                    )
+                });
+                response
+                    .on_hover_cursor(if enabled {
+                        egui::CursorIcon::PointingHand
+                    } else {
+                        egui::CursorIcon::Default
+                    })
+                    .on_hover_text(format!(
+                        "一键打开本地终端（{preferred_label}）\n点击右侧下拉箭头可切换 PowerShell / CMD / WSL / Git Bash 等终端类型"
+                    ))
+            })
+            .inner;
+        if left_response.clicked() {
+            model.menu_command = Some(new_command);
+        }
+
+        ui.add_enabled_ui(enabled, |ui| {
+            ui.spacing_mut().button_padding = egui::vec2(0.0, 0.0);
+            ui.visuals_mut().widgets.inactive.weak_bg_fill = theme::RAISED;
+            ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(1.0, LINE);
+            ui.visuals_mut().widgets.inactive.corner_radius = right_corners;
+            ui.visuals_mut().widgets.hovered.corner_radius = right_corners;
+            ui.visuals_mut().widgets.active.corner_radius = right_corners;
+            let (picker_response, _) = egui::containers::menu::MenuButton::from_button(
+                egui::Button::new("")
+                    .stroke(Stroke::new(1.0, LINE))
+                    .corner_radius(right_corners)
+                    .min_size(egui::vec2(picker_width, 28.0)),
+            )
+            .ui(ui, |ui| {
+                local_shell_menu_body(ui, model, group_id);
+            });
+            let fg = if enabled { INK } else { MUTED };
+            paint_icon(
+                ui.painter(),
+                picker_response.rect.center(),
+                Icon::ChevronDown,
+                fg,
+            );
+            picker_response.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::WidgetType::Button,
+                    enabled,
+                    "选择终端类型",
+                )
+            });
+            picker_response
+                .on_hover_cursor(if enabled {
+                    egui::CursorIcon::PointingHand
+                } else {
+                    egui::CursorIcon::Default
+                })
+                .on_hover_text(
+                    "选择本地终端类型（PowerShell / CMD / WSL / Git Bash）或新建本地配置",
+                );
+        });
+    });
+}
+
 pub(super) fn toolbar(ui: &mut egui::Ui, model: &mut WorkbenchViewModel) {
-    let wide = ui.available_width() >= 1080.0;
+    let available_width = ui.available_width();
+    let wide = available_width >= 1080.0;
+    let show_local_split = available_width >= 820.0;
     let current_ssh = !model.ssh_control_busy
         && !model.layout_paused
         && model
@@ -65,6 +319,27 @@ pub(super) fn toolbar(ui: &mut egui::Ui, model: &mut WorkbenchViewModel) {
         if tool_button(ui, Icon::Add, "＋ 新建", true, false)
             .on_hover_text("新建并保存 SSH 会话").clicked() {
             model.menu_command = Some(WorkbenchMenuCommand::NewSshProfile);
+        }
+        if show_local_split {
+            draw_local_shell_split_button(
+                ui,
+                model,
+                !model.layout_paused && !model.ssh_control_busy,
+                Some("本地终端"),
+                "本地终端",
+                88.0,
+                28.0,
+                None,
+                WorkbenchMenuCommand::NewWorkspaceTab,
+            );
+        } else {
+            ui.add_enabled_ui(!model.layout_paused && !model.ssh_control_busy, |ui| {
+                ui.menu_button("本地", |ui| {
+                    local_shell_menu_body(ui, model, None);
+                })
+                .response
+                .on_hover_text("选择并打开本地终端");
+            });
         }
         if tool_button(ui, Icon::Sessions, "会话管理", true, false).clicked() {
             model.menu_command = Some(WorkbenchMenuCommand::SshConnections);
@@ -120,14 +395,56 @@ pub(super) fn toolbar(ui: &mut egui::Ui, model: &mut WorkbenchViewModel) {
                 action(ui, model, "查找终端", WorkbenchMenuCommand::SearchTerminal);
                 ui.separator();
             }
-            action(ui, model, "本地终端", WorkbenchMenuCommand::NewWorkspaceTab);
+            ui.menu_button("本地终端", |ui| {
+                local_shell_menu_body(ui, model, None);
+            });
             action(ui, model, "凭据管理…", WorkbenchMenuCommand::Credentials);
             action(ui, model, "全局默认设置…", WorkbenchMenuCommand::GlobalSettings);
             if model.task_view { action(ui, model, "返回终端", WorkbenchMenuCommand::TerminalView); }
             if let Some(tab) = model.selected_tab {
                 ui.separator();
-                if ui.add_enabled(!model.ssh_control_busy, egui::Button::new("关闭当前标签")).clicked() {
+                let can_close = !model.ssh_control_busy && !model.layout_paused;
+                let tab_group_tabs = tabs_in_tab_group(model, tab);
+                let focused_tabs = focused_group_tabs(model);
+                if ui.add_enabled(can_close, egui::Button::new("关闭当前标签")).clicked() {
                     model.menu_command = Some(WorkbenchMenuCommand::CloseWorkspaceTab(tab));
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(
+                        can_close && tab_group_tabs.len() > 1,
+                        egui::Button::new("关闭其他标签页"),
+                    )
+                    .clicked()
+                {
+                    model.menu_command = Some(WorkbenchMenuCommand::CloseWorkspaceTabs(
+                        TabCloseScope::Other(tab),
+                    ));
+                    ui.close();
+                }
+                let has_disconnected = focused_tabs.iter().any(|t| is_tab_disconnected(model, *t));
+                if ui
+                    .add_enabled(
+                        can_close && has_disconnected,
+                        egui::Button::new("关闭已断开的标签页"),
+                    )
+                    .clicked()
+                {
+                    model.menu_command = Some(WorkbenchMenuCommand::CloseWorkspaceTabs(
+                        TabCloseScope::Disconnected(None),
+                    ));
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(
+                        can_close && !focused_tabs.is_empty(),
+                        egui::Button::new("关闭所有标签页"),
+                    )
+                    .clicked()
+                {
+                    model.menu_command = Some(WorkbenchMenuCommand::CloseWorkspaceTabs(
+                        TabCloseScope::All(None),
+                    ));
                     ui.close();
                 }
             }

@@ -52,6 +52,7 @@ impl DesktopApp {
         let busy = self.ssh_control.is_some()
             || self.workspace.pending_launch.is_some()
             || self.closing_workspace_tab.is_some()
+            || !self.pending_close_tabs.is_empty()
             || self.view_model.terminate_pending
             || view
                 .as_ref()
@@ -147,6 +148,51 @@ impl DesktopApp {
             }
         }
         self.view_model.ssh_tab_states.clone_from(&states);
+        let mut disconnected = std::collections::BTreeSet::new();
+        let summaries = view.as_ref().and_then(|v| v.sessions.as_deref());
+        for binding in &self.workspace.document.bindings {
+            let tab = binding.tab_id;
+            if self.workspace.window_of_tab(tab) != Some(self.workspace.window_id) {
+                continue;
+            }
+            if self.workspace.pending_launch == Some(tab) {
+                continue;
+            }
+            let ssh_state = states.get(&tab).copied();
+            if matches!(
+                ssh_state,
+                Some(
+                    SshConnectionState::Connecting
+                        | SshConnectionState::Reconnecting
+                        | SshConnectionState::Disconnecting
+                )
+            ) {
+                continue;
+            }
+            if ssh_state == Some(SshConnectionState::Disconnected) {
+                disconnected.insert(tab);
+                continue;
+            }
+            let Some(session_id) = self.workspace.sessions.get(&tab).copied() else {
+                disconnected.insert(tab);
+                continue;
+            };
+            let exited_in_summary = summaries.is_some_and(|list| {
+                list.iter()
+                    .find(|s| s.session_id == session_id.as_uuid().as_bytes())
+                    .is_some_and(|s| !s.running && !s.reconnecting)
+            });
+            let exited_on_primary = view.as_ref().is_some_and(|v| {
+                v.session_id == Some(session_id)
+                    && !v.session_running
+                    && !v.session_reconnecting
+                    && !v.session_opening
+            });
+            if exited_in_summary || exited_on_primary {
+                disconnected.insert(tab);
+            }
+        }
+        self.view_model.disconnected_tabs = disconnected;
     }
 
     pub(super) fn request_ssh_control(&mut self, reconnect: bool) {
@@ -163,6 +209,7 @@ impl DesktopApp {
         };
         self.pending_paste = None;
         self.pending_terminal_context = None;
+        self.pending_preferred_local_shell = None;
         if let Some(sync) = &self.sync_input {
             sync.lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)

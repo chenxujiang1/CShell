@@ -67,7 +67,15 @@ pub fn validate_workspace(document: &WorkspaceDocument) -> Result<(), WorkspaceE
         || document.tab_groups.len() > 64
         || document.bindings.len() > MAX_WORKSPACE_TABS
         || document.bindings.iter().any(|b| {
-            b.title.is_empty() || b.title.len() > 256 || b.title.chars().any(char::is_control)
+            b.title.is_empty()
+                || b.title.len() > 256
+                || b.title.chars().any(char::is_control)
+                || b.local_program.as_deref().is_some_and(|program| {
+                    b.profile_id.is_some()
+                        || program.trim().is_empty()
+                        || program.len() > 4096
+                        || program.chars().any(char::is_control)
+                })
         })
         || serde_json::to_vec(document)
             .map_err(|_| WorkspaceError::InvalidLayout)?
@@ -195,5 +203,44 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn binding_local_program_round_trips_defaults_for_legacy_json_and_validates() {
+        let mut doc = WorkspaceDocument::default();
+        let tab = TabId::new();
+        doc.tab_groups[0].tabs.push(tab);
+        doc.tab_groups[0].active_tab = Some(tab);
+        doc.bindings.push(WorkspaceBinding {
+            tab_id: tab,
+            profile_id: None,
+            title: "Command Prompt".into(),
+            local_program: Some("C:\\Windows\\System32\\cmd.exe".into()),
+        });
+        let encoded = encode_workspace(&doc).unwrap_or_else(|e| panic!("encode: {e}"));
+        let decoded = decode_workspace(&encoded).unwrap_or_else(|e| panic!("decode: {e}"));
+        assert_eq!(decoded, doc);
+
+        // Legacy workspace documents omit local_program and must decode cleanly as None.
+        let mut legacy = doc.clone();
+        legacy.bindings[0].local_program = None;
+        let legacy_json = encode_workspace(&legacy).unwrap_or_else(|e| panic!("legacy: {e}"));
+        assert!(!String::from_utf8_lossy(&legacy_json).contains("local_program"));
+        let decoded_legacy =
+            decode_workspace(&legacy_json).unwrap_or_else(|e| panic!("decode legacy: {e}"));
+        assert_eq!(decoded_legacy.bindings[0].local_program, None);
+
+        // Combining profile_id and local_program or storing control/empty paths is rejected.
+        let mut both = doc.clone();
+        both.bindings[0].profile_id = Some(ProfileId::new());
+        assert_eq!(validate_workspace(&both), Err(WorkspaceError::Limit));
+
+        let mut empty = doc.clone();
+        empty.bindings[0].local_program = Some("   ".into());
+        assert_eq!(validate_workspace(&empty), Err(WorkspaceError::Limit));
+
+        let mut control = doc;
+        control.bindings[0].local_program = Some("cmd\n.exe".into());
+        assert_eq!(validate_workspace(&control), Err(WorkspaceError::Limit));
     }
 }

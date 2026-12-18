@@ -139,12 +139,10 @@ impl VaultController {
         };
         let epoch = self.begin_unlock(generation)?;
         let parent = self.path.parent().ok_or(VaultError::InvalidInput)?;
-        let directory = tempfile::Builder::new()
-            .prefix("vault-")
-            .tempdir_in(parent)?
-            .keep();
-        cshell_ipc::RuntimePaths::prepare(directory.clone())
+        let stage = cshell_ipc::PrivateTempDir::new_in(parent, "vault-")?;
+        cshell_ipc::RuntimePaths::prepare(stage.path().to_owned())
             .map_err(|_| VaultError::Io(std::io::ErrorKind::PermissionDenied))?;
+        let directory = stage.keep();
         let path = directory.join("master.vault");
         let root = system.then(VaultRootRef::new);
         let mut created_root = false;

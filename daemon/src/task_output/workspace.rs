@@ -30,7 +30,7 @@ pub(crate) struct WorkspaceBundle {
     pub artifact: OutputBundleArtifact,
     file: File,
     _lease: File,
-    _directory: tempfile::TempDir,
+    _directory: cshell_ipc::PrivateTempDir,
 }
 impl WorkspaceBundle {
     pub(crate) fn read(&self, offset: u64, limit: usize) -> Result<Vec<u8>, OutputAnalysisError> {
@@ -450,10 +450,8 @@ impl TaskOutputStore {
                 .map_err(|_| OutputAnalysisError::Invalid)?;
             let parent = RuntimePaths::prepare(self.root.join("bundles"))
                 .map_err(|_| OutputAnalysisError::Storage)?;
-            let directory = tempfile::Builder::new()
-                .prefix("bundle-")
-                .tempdir_in(parent.root())
-                .map_err(storage)?;
+            let directory =
+                cshell_ipc::PrivateTempDir::new_in(parent.root(), "bundle-").map_err(storage)?;
             RuntimePaths::prepare(directory.path().to_owned())
                 .map_err(|_| OutputAnalysisError::Storage)?;
             let lease = super::spool::lease(directory.path(), request.sources[0].run_id)
@@ -734,7 +732,7 @@ impl TaskOutputStore {
             .map_err(|_| OutputAnalysisError::Storage)?;
         // Exclusive directory claims this plan before any mutation, including after restart.
         let owned = parent.root().join(plan.id.to_string());
-        std::fs::create_dir(&owned).map_err(storage)?;
+        cshell_ipc::create_private_dir_exclusive(&owned).map_err(storage)?;
         RuntimePaths::prepare(owned.clone()).map_err(|_| OutputAnalysisError::Storage)?;
         let mut receipt = OutputRetentionReceipt {
             format: "cshell.output-retention-receipt".into(),

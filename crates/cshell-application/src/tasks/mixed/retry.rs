@@ -62,6 +62,7 @@ pub enum MixedRetryBlock {
     Succeeded,
     CommandNotIdempotent,
     UncertainFile,
+    PendingCleanup,
     ActiveFile,
 }
 pub fn mixed_retry_block(
@@ -92,6 +93,12 @@ pub fn mixed_retry_block(
                 if row.phase == UploadPhase::Unknown {
                     return Some(MixedRetryBlock::UncertainFile);
                 }
+                if matches!(
+                    row.phase,
+                    UploadPhase::CleanupRequired | UploadPhase::Committed
+                ) {
+                    return Some(MixedRetryBlock::PendingCleanup);
+                }
                 if row.phase.active() {
                     return Some(MixedRetryBlock::ActiveFile);
                 }
@@ -99,6 +106,12 @@ pub fn mixed_retry_block(
             MixedReceipt::Download { row } => {
                 if row.phase == DownloadPhase::Unknown {
                     return Some(MixedRetryBlock::UncertainFile);
+                }
+                if matches!(
+                    row.phase,
+                    DownloadPhase::CleanupRequired | DownloadPhase::Committed
+                ) {
+                    return Some(MixedRetryBlock::PendingCleanup);
                 }
                 if row.phase.active() {
                     return Some(MixedRetryBlock::ActiveFile);

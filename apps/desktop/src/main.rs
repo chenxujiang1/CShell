@@ -30,6 +30,7 @@ mod interaction_regressions;
 mod interactive_workbench_gate;
 mod jump_reuse_panel;
 mod keyboard_auth;
+mod local_drop;
 mod managed_keys_panel;
 mod mixed_connection;
 mod mixed_panel;
@@ -165,6 +166,27 @@ struct TerminalClickState {
     last_position: Option<winit::dpi::PhysicalPosition<f64>>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct BatchCloseTargetSnapshot {
+    tab: cshell_domain::TabId,
+    session: Option<SessionId>,
+    active: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PendingBatchCloseConfirm {
+    scope: cshell_ui::TabCloseScope,
+    keep: Option<cshell_domain::TabId>,
+    targets: Vec<BatchCloseTargetSnapshot>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct PendingWorkspaceTabClose {
+    tab: cshell_domain::TabId,
+    session: SessionId,
+    connection_id: u64,
+}
+
 #[derive(Default)]
 struct DesktopApp {
     // Outer None means no saved transition; inner None means terminal focus.
@@ -173,6 +195,7 @@ struct DesktopApp {
     keyboard_auth: keyboard_auth::Dialog,
     zmodem: zmodem_panel::Panel,
     terminal_upload: terminal_upload::Panel,
+    drop_position: DropPosition,
     accesskit_proxy: Option<EventLoopProxy<DesktopEvent>>,
     window: Option<Arc<Window>>,
     renderer: Option<WindowRenderer>,
@@ -184,7 +207,7 @@ struct DesktopApp {
     egui_state: Option<egui_winit::State>,
     egui_repaint_deadline: Option<std::time::Instant>,
     last_renderer_attempt: Option<std::time::Instant>,
-    renderer_recovering: bool,
+    renderer_recovery: RendererRecoveryState,
     renderer_needs_font_upload: bool,
     view_model: WorkbenchViewModel,
     ssh_targets: std::collections::BTreeMap<SessionId, cshell_ipc::SessionSshTarget>,
@@ -238,7 +261,11 @@ struct DesktopApp {
     tab_activity: tab_activity::TabActivity,
     daemon_config: Option<DesktopConnectionConfig>,
     workspace_layout_error: Option<String>,
-    closing_workspace_tab: Option<cshell_domain::TabId>,
+    closing_workspace_tab: Option<PendingWorkspaceTabClose>,
+    closing_daemon: Option<DesktopDaemonConnection>,
+    terminate_connection_id: Option<u64>,
+    pending_close_tabs: std::collections::VecDeque<cshell_domain::TabId>,
+    pending_batch_close_confirm: Option<PendingBatchCloseConfirm>,
     ssh_control: Option<ssh_session_controls::PendingSshControl>,
     ssh_tab_states: Arc<
         std::sync::Mutex<
@@ -249,6 +276,7 @@ struct DesktopApp {
     cached_tab_views: std::collections::BTreeMap<cshell_domain::TabId, CachedTabView>,
     terminal_surface: TerminalSurfaceModel,
     terminal_decorations: TerminalDecorations,
+    terminal_accessibility: terminal_accessibility::TerminalAccessibilityState,
     terminal_search: Option<TerminalSearchWorker>,
     terminal_search_open: bool,
     terminal_search_focus_requested: bool,
@@ -277,6 +305,7 @@ struct DesktopApp {
     terminal_ime: terminal_ime::State,
     terminal_reconnect: terminal_reconnect::State,
     pending_paste: Option<PendingPaste>,
+    pending_ambiguous_drop: Option<PendingAmbiguousDrop>,
     wheel_row_accumulator: f64,
     modifiers: ModifiersState,
     cursor_blink: CursorBlinkState,
@@ -290,9 +319,122 @@ struct DesktopApp {
     profile_policy_stamp: Option<(u64, u64, u64)>,
     terminal_policy_panel: terminal_policy_panel::TerminalPolicyPanel,
     pending_terminal_context: Option<std::sync::Arc<cshell_application::TerminalResolutionReport>>,
+    pending_preferred_local_shell: Option<(cshell_domain::TabId, String)>,
+    pending_launch_local_program: Option<(cshell_domain::TabId, SessionLocalTarget)>,
+    session_local_programs: std::collections::BTreeMap<SessionId, SessionLocalTarget>,
     saved_profiles_generation: Option<u64>,
     default_terminal_theme: TerminalTheme,
     profile_themes: std::collections::BTreeMap<cshell_domain::ProfileId, TerminalTheme>,
+}
+
+const RAPID_RENDERER_FAILURE_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
+const HARDWARE_RECOVERY_FAILURE_THRESHOLD: u8 = 3;
+
+#[derive(Default)]
+pub(crate) struct RendererRecoveryState {
+    recovering: bool,
+    last_ready: Option<std::time::Instant>,
+    rapid_failures: u8,
+}
+
+impl RendererRecoveryState {
+    pub(crate) fn note_ready(&mut self, now: std::time::Instant) {
+        self.recovering = false;
+        self.last_ready = Some(now);
+    }
+
+    pub(crate) fn note_failure(&mut self, now: std::time::Instant) {
+        self.recovering = true;
+        if self.last_ready.is_some_and(|ready| {
+            now.saturating_duration_since(ready) < RAPID_RENDERER_FAILURE_WINDOW
+        }) {
+            self.rapid_failures = self.rapid_failures.saturating_add(1);
+        } else {
+            self.rapid_failures = 1;
+        }
+    }
+
+    pub(crate) fn note_recovery_init_failure(&mut self) {
+        self.recovering = true;
+        self.rapid_failures = self.rapid_failures.saturating_add(1);
+    }
+
+    pub(crate) fn is_recovering(&self) -> bool {
+        self.recovering
+    }
+
+    pub(crate) fn prefer_software(&self, force_software_recovery: bool) -> bool {
+        if !self.recovering {
+            return false;
+        }
+        force_software_recovery || self.rapid_failures >= HARDWARE_RECOVERY_FAILURE_THRESHOLD
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SessionLocalTarget {
+    program: String,
+    wsl_distro: Option<String>,
+}
+
+struct PendingAmbiguousDrop {
+    paths: Vec<std::path::PathBuf>,
+}
+
+// Winit reports one DroppedFile per path. Keep the first sample, including
+// an unavailable position, until egui consumes the batch on the next frame.
+#[derive(Default)]
+enum DropPosition {
+    #[default]
+    Idle,
+    Captured(Option<egui::Pos2>),
+}
+
+impl DropPosition {
+    fn capture(&mut self, cursor: impl FnOnce() -> Option<egui::Pos2>) {
+        if matches!(self, Self::Idle) {
+            *self = Self::Captured(cursor());
+        }
+    }
+
+    fn take_for_frame(
+        &mut self,
+        dropped: bool,
+        hovering: bool,
+        cursor: impl FnOnce() -> Option<egui::Pos2>,
+    ) -> Option<egui::Pos2> {
+        match (dropped, std::mem::take(self)) {
+            (true, Self::Captured(position)) => position,
+            (false, _) if hovering => cursor(),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum DropTargetResolution {
+    Pane {
+        rect: egui::Rect,
+        tab_id: Option<cshell_domain::TabId>,
+    },
+    OutsidePanes,
+    UnknownLocation,
+}
+
+fn resolve_trusted_drop_pane(
+    drag_pointer: Option<egui::Pos2>,
+    panes: &[cshell_ui::WorkspacePaneView],
+) -> DropTargetResolution {
+    let Some(pos) = drag_pointer else {
+        return DropTargetResolution::UnknownLocation;
+    };
+    panes.iter().find(|pane| pane.rect.contains(pos)).map_or(
+        DropTargetResolution::OutsidePanes,
+        |pane| DropTargetResolution::Pane {
+            rect: pane.rect,
+            tab_id: pane.tab_id,
+        },
+    )
 }
 
 #[derive(Default)]
@@ -352,6 +494,16 @@ struct PendingPaste {
     text: String,
     session_id: SessionId,
     session_title: String,
+    local_only: bool,
+    target_tab: Option<cshell_domain::TabId>,
+}
+
+struct PendingLocalDrop {
+    tab: Option<cshell_domain::TabId>,
+    dialect: local_drop::LocalShellDialect,
+    wsl_distro: Option<String>,
+    paths: Vec<std::path::PathBuf>,
+    blocked: bool,
 }
 
 impl DesktopApp {
@@ -553,11 +705,13 @@ impl DesktopApp {
             self.view_model.terminal_generation =
                 view.snapshot.as_ref().map(|snapshot| snapshot.generation);
             if let Some(snapshot) = view.snapshot {
-                redraw_needed |= self.cursor_blink.synchronize(
-                    Some(snapshot.as_ref()),
-                    self.window_active && view.connected,
-                    now,
-                );
+                if self.log_surface.is_none() {
+                    redraw_needed |= self.cursor_blink.synchronize(
+                        Some(snapshot.as_ref()),
+                        self.window_active && view.connected,
+                        now,
+                    );
+                }
                 redraw_needed |= self.terminal_surface.submit_snapshot(snapshot);
             }
             if let Some(page) = view.log_page
@@ -716,10 +870,43 @@ impl DesktopApp {
                     .then_some((id, summary.ssh_target.as_ref()?.clone()))
             })
             .collect();
+        let mut daemon_local_targets: Vec<(SessionId, SessionLocalTarget)> = view
+            .sessions
+            .iter()
+            .flatten()
+            .filter_map(|summary| {
+                let id = SessionId::from_bytes(summary.session_id.as_slice().try_into().ok()?);
+                let target = summary.local_target.as_ref()?;
+                (opened.contains(&id) && !target.program.trim().is_empty()).then(|| {
+                    (
+                        id,
+                        SessionLocalTarget {
+                            program: target.program.clone(),
+                            wsl_distro: target.wsl_distro.clone(),
+                        },
+                    )
+                })
+            })
+            .collect();
+        if let (Some(id), Some(target)) = (view.session_id, view.session_local_target.as_ref())
+            && opened.contains(&id)
+            && !target.program.trim().is_empty()
+        {
+            daemon_local_targets.push((
+                id,
+                SessionLocalTarget {
+                    program: target.program.clone(),
+                    wsl_distro: target.wsl_distro.clone(),
+                },
+            ));
+        }
         let changed = self.view_model.sessions != sessions
             || self.view_model.reusable_ssh_sessions != reusable
             || self.ssh_targets != targets;
         drop(opened);
+        for (id, target) in daemon_local_targets {
+            self.session_local_programs.insert(id, target);
+        }
         if self.ssh_targets != targets {
             self.ssh_targets = targets;
             self.refresh_ssh_route_labels();
@@ -852,15 +1039,15 @@ impl DesktopApp {
                 (
                     &mut self.terminal_surface,
                     &mut self.log_surface,
-                    &self.terminal_decorations,
-                    &self.log_decorations,
+                    &mut self.terminal_decorations,
+                    &mut self.log_decorations,
                 )
             } else if let Some(cached) = cached {
                 (
                     &mut cached.surface,
                     &mut cached.log_surface,
-                    &cached.decorations,
-                    &cached.log_decorations,
+                    &mut cached.decorations,
+                    &mut cached.log_decorations,
                 )
             } else {
                 frames.push(SplitRenderFrame {
@@ -878,8 +1065,6 @@ impl DesktopApp {
             let mut frame = SplitRenderFrame {
                 viewport,
                 theme,
-                decorations: decorations.clone(),
-                log_decorations: log_decorations.clone(),
                 focused,
                 ..Default::default()
             };
@@ -930,12 +1115,14 @@ impl DesktopApp {
                         revision,
                         rules,
                         terminal.snapshot.clone(),
-                        &mut frame.decorations,
+                        decorations,
                     );
                 } else if let Some(log) = &frame.log {
-                    worker.log(session, revision, rules, log, &mut frame.log_decorations);
+                    worker.log(session, revision, rules, log, log_decorations);
                 }
             }
+            frame.decorations = decorations.clone();
+            frame.log_decorations = log_decorations.clone();
             frames.push(frame);
         }
         Some(frames)
@@ -1057,7 +1244,7 @@ impl DesktopApp {
                 .or_else(|| self.sync_daemons.remove(&tab));
         } else if let Some(connection) = self.pane_daemons.remove(&tab) {
             if let Some(idle) = self.daemon.take() {
-                idle.retire();
+                self.retire_or_keep_closing_daemon(idle);
             }
             self.daemon = Some(connection);
         }
@@ -1110,6 +1297,8 @@ impl DesktopApp {
     }
 
     fn activate_workspace_tab(&mut self, tab: cshell_domain::TabId) {
+        let _ = self.sync_termination();
+        let _ = self.poll_closing_workspace_tab();
         if self
             .workspace_connection
             .as_ref()
@@ -1133,9 +1322,22 @@ impl DesktopApp {
     /// Restore an existing runtime view without modifying the saved layout.
     /// Process-close recovery must also work while autosave is paused.
     fn resume_workspace_tab_runtime(&mut self, tab: cshell_domain::TabId) {
+        let _ = self.sync_termination();
+        let _ = self.poll_closing_workspace_tab();
+        if self.workspace.window_of_tab(tab) != Some(self.workspace.window_id) {
+            return;
+        }
         self.switch_tab_view(tab);
         self.view_model.selected = self.workspace.sessions.get(&tab).copied();
         if let Some(daemon) = &self.daemon {
+            if self.is_active_close_connection(daemon.id())
+                || self
+                    .closing_workspace_tab
+                    .is_some_and(|pending| pending.tab == tab)
+            {
+                self.pending_tab = None;
+                return;
+            }
             if let Some(id) = self.view_model.selected {
                 if daemon.view().session_id != Some(id) {
                     self.pending_tab = Some(id);
@@ -1152,6 +1354,8 @@ impl DesktopApp {
 
     fn prepare_profile_tab(&mut self, id: cshell_domain::ProfileId) -> bool {
         if self.workspace.pending_launch.is_some()
+            || self.closing_workspace_tab.is_some()
+            || !self.pending_close_tabs.is_empty()
             || self
                 .workspace_connection
                 .as_ref()
@@ -1161,6 +1365,7 @@ impl DesktopApp {
             return false;
         }
         if let Some(tab) = self.current_workspace_tab
+            && self.workspace.group_of_tab(tab) == Some(self.workspace.focused_group())
             && !self.workspace.sessions.contains_key(&tab)
             && self
                 .workspace
@@ -1173,10 +1378,15 @@ impl DesktopApp {
                 view.session_profile_id == Some(id) && view.launch_error.is_some()
             })
         {
+            self.pending_launch_local_program = self
+                .saved_local_target_for_profile(id)
+                .map(|target| (tab, target));
             self.workspace.pending_launch = Some(tab);
             return true;
         }
         self.pending_terminal_context = None;
+        self.pending_preferred_local_shell = None;
+        self.pending_launch_local_program = None;
         let title = self
             .profiles
             .as_ref()
@@ -1188,6 +1398,9 @@ impl DesktopApp {
             return false;
         };
         self.switch_tab_view(tab);
+        self.pending_launch_local_program = self
+            .saved_local_target_for_profile(id)
+            .map(|target| (tab, target));
         self.workspace.pending_launch = Some(tab);
         self.view_model.selected = None;
         self.refresh_workspace_tabs();
@@ -1239,12 +1452,12 @@ impl DesktopApp {
             .remove(&tab);
         self.cached_tab_views.remove(&tab);
         if let Some(connection) = self.pane_daemons.remove(&tab) {
-            connection.retire();
+            self.retire_or_keep_closing_daemon(connection);
         }
         if self.current_workspace_tab == Some(tab) {
             self.current_workspace_tab = None;
             if let Some(connection) = self.daemon.take() {
-                connection.retire();
+                self.retire_or_keep_closing_daemon(connection);
             }
             self.terminal_surface = Default::default();
             self.terminal_decorations = Default::default();
@@ -1275,6 +1488,14 @@ impl DesktopApp {
 
     fn request_termination(&mut self, id: SessionId) {
         self.ensure_metadata_connection();
+        if self.view_model.terminate_pending
+            || self.closing_workspace_tab.is_some()
+            || !self.pending_close_tabs.is_empty()
+        {
+            self.view_model.terminate_error =
+                Some("另一个关闭或终止操作仍在进行，请等待完成后重试。".to_owned());
+            return;
+        }
         let observed = self
             .view_model
             .sessions
@@ -1285,10 +1506,12 @@ impl DesktopApp {
                 .sessions
                 .values()
                 .any(|session| *session == id);
+        let mut connection_id = None;
         let error = if self.workspace.pending_launch.is_some() {
             Some("当前连接操作尚未完成，请等待后重试。".to_owned())
         } else if let Some(daemon) = &self.daemon {
             if observed && daemon.terminate_observed_session(id) {
+                connection_id = Some(daemon.id());
                 None
             } else {
                 Some(
@@ -1301,7 +1524,10 @@ impl DesktopApp {
         };
         self.view_model.terminate_pending = error.is_none();
         self.view_model.terminate_error = error;
-        if self.view_model.terminate_pending {
+        self.terminate_connection_id = connection_id;
+        if self.view_model.terminate_pending
+            && let Some(connection_id) = connection_id
+        {
             self.closing_workspace_tab = self
                 .workspace
                 .sessions
@@ -1310,32 +1536,872 @@ impl DesktopApp {
                     **session == id
                         && self.workspace.window_of_tab(**tab) == Some(self.workspace.window_id)
                 })
-                .map(|(tab, _)| *tab);
+                .map(|(tab, _)| PendingWorkspaceTabClose {
+                    tab: *tab,
+                    session: id,
+                    connection_id,
+                });
             self.pending_paste = None;
         }
     }
 
-    fn sync_termination(&mut self, view: &daemon_connection::DesktopDaemonView) -> bool {
+    fn sync_termination(&mut self) -> bool {
         if !self.view_model.terminate_pending {
             return false;
         }
-        if view.closed_session == self.view_model.terminate_target && view.closed_session.is_some()
+        let tracked_id = self.terminate_connection_id;
+        let Some(view) = tracked_id
+            .and_then(|id| self.daemon_view_by_id(id))
+            .or_else(|| self.daemon.as_ref().map(DesktopDaemonConnection::view))
+        else {
+            self.view_model.terminate_pending = false;
+            self.view_model.terminate_error = Some("终止会话的连接已断开，请重试。".into());
+            self.terminate_connection_id = None;
+            if let Some(id) = tracked_id
+                && self
+                    .closing_workspace_tab
+                    .is_some_and(|pending| pending.connection_id == id)
+            {
+                self.closing_workspace_tab = None;
+            }
+            return true;
+        };
+        if view.closed_session == self.view_model.terminate_target
+            && let Some(closed) = view.closed_session
         {
+            self.forget_closed_session(closed);
             self.view_model.terminate_pending = false;
             self.view_model.confirm_terminate = false;
             self.view_model.terminate_target = None;
             self.view_model.terminate_error = None;
+            self.terminate_connection_id = None;
+            if let Some(id) = tracked_id
+                && self.closing_workspace_tab.is_none()
+            {
+                self.finish_closing_connection(id);
+            }
             true
         } else if view.close_pending.is_none()
             && let Some(error) = &view.close_error
         {
             self.view_model.terminate_pending = false;
             self.view_model.terminate_error = Some(error.clone());
-            self.closing_workspace_tab = None;
+            self.terminate_connection_id = None;
+            if let Some(id) = tracked_id {
+                if self
+                    .closing_workspace_tab
+                    .is_some_and(|pending| pending.connection_id == id)
+                {
+                    self.closing_workspace_tab = None;
+                }
+                self.finish_closing_connection(id);
+            } else {
+                self.closing_workspace_tab = None;
+            }
             true
         } else {
             false
         }
+    }
+
+    fn direct_local_shell_supported(&self) -> bool {
+        self.view_model.discovered_local_shell_supported != Some(false)
+    }
+
+    fn sync_daemon_local_shell_capability(
+        &mut self,
+        view: &daemon_connection::DesktopDaemonView,
+    ) -> bool {
+        if !view.protocol_negotiated {
+            return false;
+        }
+        let supported = Some(view.discovered_local_shell_supported);
+        let changed = self.view_model.discovered_local_shell_supported != supported;
+        self.view_model.discovered_local_shell_supported = supported;
+        changed
+    }
+
+    fn commit_pending_preferred_local_shell(
+        &mut self,
+        tab: cshell_domain::TabId,
+        profile: Option<cshell_domain::ProfileId>,
+    ) -> bool {
+        let Some((pending_tab, program)) = self.pending_preferred_local_shell.take() else {
+            return false;
+        };
+        if pending_tab == tab && profile.is_none() {
+            self.view_model.preferred_local_shell = Some(program.clone());
+            self.profile_panel.set_preferred_local_shell(Some(program));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn default_local_shell_program(&self) -> Option<String> {
+        self.view_model
+            .local_shells
+            .first()
+            .map(|shell| shell.program.clone())
+    }
+
+    fn infer_local_program_from_title(&self, title: &str) -> Option<String> {
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(shell) = self
+            .view_model
+            .local_shells
+            .iter()
+            .find(|shell| shell.name.eq_ignore_ascii_case(trimmed))
+        {
+            return Some(shell.program.clone());
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.contains("powershell") || lower.contains("pwsh") {
+            Some("pwsh.exe".to_owned())
+        } else if lower == "wsl" || lower.contains("wsl") {
+            Some("wsl.exe".to_owned())
+        } else if lower.contains("command prompt") || lower == "cmd" || lower.contains("cmd.exe") {
+            Some("cmd.exe".to_owned())
+        } else if lower.contains("git bash") || lower == "bash" || lower.contains("bash.exe") {
+            Some(if cfg!(windows) {
+                "bash.exe".to_owned()
+            } else {
+                "/bin/bash".to_owned()
+            })
+        } else {
+            None
+        }
+    }
+
+    fn saved_local_target_for_profile(
+        &self,
+        profile_id: cshell_domain::ProfileId,
+    ) -> Option<SessionLocalTarget> {
+        let connection = self
+            .profiles
+            .as_ref()?
+            .view()
+            .catalog?
+            .local_connections
+            .into_iter()
+            .find(|connection| connection.profile_id == profile_id)?;
+        let program = if !connection.program.trim().is_empty() {
+            connection.program
+        } else {
+            self.default_local_shell_program()?
+        };
+        let wsl_distro = local_drop::extract_wsl_distro_from_args(&connection.args);
+        Some(SessionLocalTarget {
+            program,
+            wsl_distro,
+        })
+    }
+
+    fn record_observed_local_session_program(
+        &mut self,
+        tab: cshell_domain::TabId,
+        session: SessionId,
+        profile: Option<cshell_domain::ProfileId>,
+        title: &str,
+        daemon_local_target: Option<&cshell_ipc::SessionLocalTarget>,
+    ) {
+        let pending = self
+            .pending_launch_local_program
+            .take()
+            .and_then(|(pending_tab, target)| (pending_tab == tab).then_some(target));
+        if let Some(target) = daemon_local_target.filter(|target| !target.program.trim().is_empty())
+        {
+            self.session_local_programs.insert(
+                session,
+                SessionLocalTarget {
+                    program: target.program.clone(),
+                    wsl_distro: target.wsl_distro.clone(),
+                },
+            );
+            return;
+        }
+        if self.session_local_programs.contains_key(&session) {
+            return;
+        }
+        if profile.is_some() {
+            // Only trust the launch-time snapshot captured by this desktop run or
+            // daemon launch metadata. Never fall back to reading the mutable saved
+            // Profile on reattach, as it may have been edited after process launch.
+            if let Some(target) = pending {
+                self.session_local_programs.insert(session, target);
+            }
+            return;
+        }
+        let binding_program = self
+            .workspace
+            .document
+            .bindings
+            .iter()
+            .find(|binding| binding.tab_id == tab)
+            .and_then(|binding| binding.local_program.clone());
+        if let Some(target) = pending.or_else(|| {
+            binding_program
+                .or_else(|| self.infer_local_program_from_title(title))
+                .or_else(|| self.default_local_shell_program())
+                .map(|program| SessionLocalTarget {
+                    program,
+                    wsl_distro: None,
+                })
+        }) {
+            self.session_local_programs.insert(session, target);
+        }
+    }
+
+    fn clear_failed_pending_launch(&mut self, view: &daemon_connection::DesktopDaemonView) -> bool {
+        let mut changed = false;
+        if !view.session_opening && !view.connected && self.workspace.pending_launch.is_some() {
+            if view.session_profile_id.is_none()
+                && let Some(error) = &view.launch_error
+            {
+                self.view_model.input_warning = Some(error.clone());
+                changed = true;
+            }
+            self.workspace.pending_launch = None;
+            self.pending_terminal_context = None;
+            self.pending_preferred_local_shell = None;
+            self.pending_launch_local_program = None;
+        }
+        changed
+    }
+
+    fn open_local_shell_index(&mut self, index: usize) -> bool {
+        if !self.direct_local_shell_supported() {
+            self.view_model.input_warning = Some(
+                "当前后台服务版本不支持直接选择终端类型，请重启后台服务后重试，或点击「默认本地终端」直接打开。"
+                    .into(),
+            );
+            return true;
+        }
+        let Some(shell) = self.view_model.local_shells.get(index).cloned() else {
+            return false;
+        };
+        if !self.workspace_loaded
+            || self.workspace.pending_launch.is_some()
+            || self.closing_workspace_tab.is_some()
+            || !self.pending_close_tabs.is_empty()
+        {
+            return false;
+        }
+        let Some(tab) = self
+            .workspace
+            .add_local_shell(Some(shell.program.clone()), shell.name)
+        else {
+            return false;
+        };
+        self.switch_tab_view(tab);
+        self.view_model.selected = None;
+        self.workspace.pending_launch = Some(tab);
+        self.pending_preferred_local_shell = Some((tab, shell.program.clone()));
+        self.pending_launch_local_program = Some((
+            tab,
+            SessionLocalTarget {
+                program: shell.program.clone(),
+                wsl_distro: None,
+            },
+        ));
+        if self
+            .daemon
+            .as_ref()
+            .is_some_and(|daemon| daemon.new_local_shell(shell.program))
+        {
+            self.terminal_surface = TerminalSurfaceModel::default();
+            self.terminal_decorations = TerminalDecorations::default();
+            self.terminal_clipboard = terminal_clipboard::State::default();
+            self.log_surface = None;
+            self.terminal_scrollback = false;
+        } else {
+            self.workspace.pending_launch = None;
+            self.pending_preferred_local_shell = None;
+            self.pending_launch_local_program = None;
+        }
+        self.refresh_workspace_tabs();
+        true
+    }
+
+    fn new_workspace_tab(&mut self) {
+        let direct_local_supported = self.direct_local_shell_supported();
+        let preferred = if direct_local_supported {
+            self.view_model
+                .preferred_local_shell
+                .as_deref()
+                .and_then(|program| {
+                    self.view_model
+                        .local_shells
+                        .iter()
+                        .find(|shell| shell.program == program)
+                        .cloned()
+                })
+        } else {
+            None
+        };
+        let title = preferred
+            .as_ref()
+            .map(|shell| shell.name.clone())
+            .or_else(|| {
+                direct_local_supported
+                    .then(|| {
+                        self.view_model
+                            .local_shells
+                            .first()
+                            .map(|shell| shell.name.clone())
+                    })
+                    .flatten()
+            })
+            .unwrap_or_else(|| "本地终端".into());
+        let launched_program = preferred
+            .as_ref()
+            .map(|shell| shell.program.clone())
+            .or_else(|| self.default_local_shell_program());
+        if self.workspace_loaded
+            && self.workspace.pending_launch.is_none()
+            && self.closing_workspace_tab.is_none()
+            && self.pending_close_tabs.is_empty()
+            && let Some(tab) = self
+                .workspace
+                .add_local_shell(preferred.as_ref().map(|shell| shell.program.clone()), title)
+        {
+            self.switch_tab_view(tab);
+            self.view_model.selected = None;
+            self.pending_preferred_local_shell = None;
+            self.pending_launch_local_program = launched_program.map(|program| {
+                (
+                    tab,
+                    SessionLocalTarget {
+                        program,
+                        wsl_distro: None,
+                    },
+                )
+            });
+            self.workspace.pending_launch = Some(tab);
+            let launched = self.daemon.as_ref().is_some_and(|daemon| {
+                if let Some(shell) = preferred {
+                    daemon.new_local_shell(shell.program)
+                } else {
+                    daemon.new_default_shell()
+                }
+            });
+            if launched {
+                self.terminal_surface = TerminalSurfaceModel::default();
+                self.terminal_decorations = TerminalDecorations::default();
+                self.terminal_clipboard = terminal_clipboard::State::default();
+                self.log_surface = None;
+                self.terminal_scrollback = false;
+            } else {
+                self.workspace.pending_launch = None;
+                self.pending_launch_local_program = None;
+            }
+            self.refresh_workspace_tabs();
+        }
+    }
+
+    fn open_workspace_tab(&mut self, tab: cshell_domain::TabId) {
+        if self.workspace.pending_launch.is_none()
+            && self.closing_workspace_tab.is_none()
+            && self.pending_close_tabs.is_empty()
+            && let Some(binding) = self
+                .workspace
+                .document
+                .bindings
+                .iter()
+                .find(|b| b.tab_id == tab)
+                .cloned()
+        {
+            let direct_local_supported = self.direct_local_shell_supported();
+            let launched_target = if let Some(profile_id) = binding.profile_id {
+                self.saved_local_target_for_profile(profile_id)
+            } else {
+                binding
+                    .local_program
+                    .clone()
+                    .filter(|_| direct_local_supported)
+                    .or_else(|| self.default_local_shell_program())
+                    .map(|program| SessionLocalTarget {
+                        program,
+                        wsl_distro: None,
+                    })
+            };
+            self.pending_preferred_local_shell = None;
+            self.pending_launch_local_program = launched_target.map(|target| (tab, target));
+            self.workspace.pending_launch = Some(tab);
+            let accepted = self.daemon.as_ref().is_some_and(|daemon| {
+                if let Some(id) = binding.profile_id {
+                    daemon.open_profile(id)
+                } else if let Some(program) =
+                    binding.local_program.filter(|_| direct_local_supported)
+                {
+                    daemon.new_local_shell(program)
+                } else {
+                    daemon.new_default_shell()
+                }
+            });
+            if !accepted {
+                self.workspace.pending_launch = None;
+                self.pending_launch_local_program = None;
+            }
+        }
+    }
+
+    fn new_workspace_tab_in_group(&mut self, group_id: cshell_domain::TabGroupId) {
+        if !self.workspace_loaded
+            || self.workspace.pending_launch.is_some()
+            || self.closing_workspace_tab.is_some()
+            || !self.pending_close_tabs.is_empty()
+        {
+            return;
+        }
+        if self.workspace.focus_group(group_id) {
+            self.new_workspace_tab();
+        }
+    }
+
+    fn open_local_shell_in_group(
+        &mut self,
+        index: usize,
+        group_id: cshell_domain::TabGroupId,
+    ) -> bool {
+        if !self.direct_local_shell_supported() {
+            return self.open_local_shell_index(index);
+        }
+        if self.view_model.local_shells.get(index).is_none()
+            || !self.workspace_loaded
+            || self.workspace.pending_launch.is_some()
+            || self.closing_workspace_tab.is_some()
+            || !self.pending_close_tabs.is_empty()
+        {
+            return false;
+        }
+        if self.workspace.focus_group(group_id) {
+            self.open_local_shell_index(index)
+        } else {
+            false
+        }
+    }
+
+    fn forget_closed_session(&mut self, session: SessionId) {
+        self.opened_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&session);
+        self.session_local_programs.remove(&session);
+        self.view_model.sessions.retain(|entry| entry.id != session);
+    }
+
+    fn is_active_close_connection(&self, connection_id: u64) -> bool {
+        self.closing_workspace_tab
+            .is_some_and(|pending| pending.connection_id == connection_id)
+            || self.terminate_connection_id == Some(connection_id)
+    }
+
+    fn retire_or_keep_closing_daemon(&mut self, connection: DesktopDaemonConnection) {
+        if self.is_active_close_connection(connection.id()) {
+            if let Some(previous) = self.closing_daemon.replace(connection) {
+                previous.retire();
+            }
+        } else {
+            connection.retire();
+        }
+    }
+
+    fn daemon_view_by_id(
+        &self,
+        connection_id: u64,
+    ) -> Option<daemon_connection::DesktopDaemonView> {
+        if let Some(daemon) = &self.daemon
+            && daemon.id() == connection_id
+        {
+            return Some(daemon.view());
+        }
+        if let Some(connection) = self
+            .pane_daemons
+            .values()
+            .find(|connection| connection.id() == connection_id)
+        {
+            return Some(connection.view());
+        }
+        if let Some(connection) = self
+            .sync_daemons
+            .values()
+            .find(|connection| connection.id() == connection_id)
+        {
+            return Some(connection.view());
+        }
+        if let Some(connection) = &self.closing_daemon
+            && connection.id() == connection_id
+        {
+            return Some(connection.view());
+        }
+        None
+    }
+
+    fn finish_closing_connection(&mut self, connection_id: u64) {
+        if self.is_active_close_connection(connection_id) {
+            return;
+        }
+        if self
+            .closing_daemon
+            .as_ref()
+            .is_some_and(|connection| connection.id() == connection_id)
+        {
+            if let Some(connection) = self.closing_daemon.take() {
+                connection.retire();
+            }
+            return;
+        }
+        if let Some(daemon) = &self.daemon
+            && daemon.id() == connection_id
+        {
+            if let Some(tab) = self.current_workspace_tab
+                && !self.pending_close_tabs.contains(&tab)
+            {
+                if let Some(&session) = self.workspace.sessions.get(&tab) {
+                    if daemon.view().session_id != Some(session) {
+                        self.pending_tab = Some(session);
+                        daemon.attach_session(session);
+                    }
+                } else {
+                    daemon.detach_for_placeholder();
+                }
+            }
+            return;
+        }
+        if let Some((&tab, connection)) = self
+            .pane_daemons
+            .iter()
+            .find(|(_, connection)| connection.id() == connection_id)
+            && !self.pending_close_tabs.contains(&tab)
+            && let Some(&session) = self.workspace.sessions.get(&tab)
+            && connection.view().session_id != Some(session)
+        {
+            connection.attach_session(session);
+        }
+    }
+
+    fn submit_tab_session_close(
+        &mut self,
+        tab: cshell_domain::TabId,
+        session: SessionId,
+    ) -> Option<u64> {
+        if self.current_workspace_tab != Some(tab)
+            && let Some(connection) = self.pane_daemons.get(&tab)
+            && connection.terminate_observed_session(session)
+        {
+            return Some(connection.id());
+        }
+        self.ensure_metadata_connection();
+        let daemon = self.daemon.as_ref()?;
+        daemon
+            .terminate_observed_session(session)
+            .then_some(daemon.id())
+    }
+
+    fn is_tab_disconnected(&self, tab: cshell_domain::TabId) -> bool {
+        if self.view_model.disconnected_tabs.contains(&tab) {
+            return true;
+        }
+        if self.view_model.ssh_tab_states.get(&tab).copied()
+            == Some(cshell_ui::SshConnectionState::Disconnected)
+        {
+            return true;
+        }
+        !self.workspace.sessions.contains_key(&tab) && self.workspace.pending_launch != Some(tab)
+    }
+
+    fn resolve_tab_close_targets(
+        &self,
+        scope: cshell_ui::TabCloseScope,
+    ) -> (Vec<cshell_domain::TabId>, Option<cshell_domain::TabId>) {
+        match scope {
+            cshell_ui::TabCloseScope::Other(tab) => {
+                let Some(group) = self.workspace.group_of_tab(tab) else {
+                    return (Vec::new(), None);
+                };
+                let targets = self
+                    .workspace
+                    .tabs_in_group(Some(group))
+                    .into_iter()
+                    .filter(|candidate| *candidate != tab)
+                    .collect();
+                (targets, Some(tab))
+            }
+            cshell_ui::TabCloseScope::LeftOf(tab) => {
+                let Some(group) = self.workspace.group_of_tab(tab) else {
+                    return (Vec::new(), None);
+                };
+                let tabs = self.workspace.tabs_in_group(Some(group));
+                let Some(index) = tabs.iter().position(|candidate| *candidate == tab) else {
+                    return (Vec::new(), None);
+                };
+                (tabs[..index].to_vec(), Some(tab))
+            }
+            cshell_ui::TabCloseScope::RightOf(tab) => {
+                let Some(group) = self.workspace.group_of_tab(tab) else {
+                    return (Vec::new(), None);
+                };
+                let tabs = self.workspace.tabs_in_group(Some(group));
+                let Some(index) = tabs.iter().position(|candidate| *candidate == tab) else {
+                    return (Vec::new(), None);
+                };
+                (tabs[index + 1..].to_vec(), Some(tab))
+            }
+            cshell_ui::TabCloseScope::Disconnected(group) => {
+                let targets = self
+                    .workspace
+                    .tabs_in_group(group)
+                    .into_iter()
+                    .filter(|tab| self.is_tab_disconnected(*tab))
+                    .collect();
+                (targets, None)
+            }
+            cshell_ui::TabCloseScope::All(group) => (self.workspace.tabs_in_group(group), None),
+        }
+    }
+
+    fn batch_close_dialog_title(scope: cshell_ui::TabCloseScope) -> &'static str {
+        match scope {
+            cshell_ui::TabCloseScope::Other(_) => "关闭其他标签页？",
+            cshell_ui::TabCloseScope::LeftOf(_) => "关闭左侧标签页？",
+            cshell_ui::TabCloseScope::RightOf(_) => "关闭右侧标签页？",
+            cshell_ui::TabCloseScope::Disconnected(_) => "关闭已断开的标签页？",
+            cshell_ui::TabCloseScope::All(_) => "关闭所有标签页？",
+        }
+    }
+
+    fn effective_batch_close_scope(
+        &self,
+        scope: cshell_ui::TabCloseScope,
+    ) -> cshell_ui::TabCloseScope {
+        match scope {
+            cshell_ui::TabCloseScope::Disconnected(None) => {
+                cshell_ui::TabCloseScope::Disconnected(Some(self.workspace.focused_group()))
+            }
+            cshell_ui::TabCloseScope::All(None) => {
+                cshell_ui::TabCloseScope::All(Some(self.workspace.focused_group()))
+            }
+            other => other,
+        }
+    }
+
+    fn snapshot_batch_close_targets(
+        &self,
+        scope: cshell_ui::TabCloseScope,
+    ) -> (
+        Vec<cshell_domain::TabId>,
+        Option<cshell_domain::TabId>,
+        PendingBatchCloseConfirm,
+        usize,
+    ) {
+        let (targets, keep) = self.resolve_tab_close_targets(scope);
+        let mut snapshots = Vec::with_capacity(targets.len());
+        let mut active_sessions = 0;
+        for &tab in &targets {
+            let session = self.workspace.sessions.get(&tab).copied();
+            let active = session.is_some() && !self.is_tab_disconnected(tab);
+            if active {
+                active_sessions += 1;
+            }
+            snapshots.push(BatchCloseTargetSnapshot {
+                tab,
+                session,
+                active,
+            });
+        }
+        let confirm = PendingBatchCloseConfirm {
+            scope,
+            keep,
+            targets: snapshots,
+        };
+        (targets, keep, confirm, active_sessions)
+    }
+
+    fn request_close_workspace_tabs(&mut self, scope: cshell_ui::TabCloseScope, confirmed: bool) {
+        if self
+            .workspace_connection
+            .as_ref()
+            .is_some_and(|c| c.view().paused)
+        {
+            return;
+        }
+        if self.workspace.pending_launch.is_some()
+            || self.closing_workspace_tab.is_some()
+            || !self.pending_close_tabs.is_empty()
+        {
+            return;
+        }
+        if self.daemon.is_some() {
+            self.refresh_ssh_controls();
+        }
+        let scope = self.effective_batch_close_scope(scope);
+        let (targets, keep, snapshot, active_sessions) = self.snapshot_batch_close_targets(scope);
+        if targets.is_empty() {
+            self.view_model.confirm_batch_close = None;
+            self.pending_batch_close_confirm = None;
+            return;
+        }
+        if confirmed {
+            let expected = self.pending_batch_close_confirm.take();
+            if expected.as_ref() != Some(&snapshot) {
+                self.pending_paste = None;
+                self.pending_batch_close_confirm = Some(snapshot);
+                self.view_model.confirm_batch_close = Some(cshell_ui::BatchCloseConfirmState {
+                    scope,
+                    title: Self::batch_close_dialog_title(scope).into(),
+                    total_tabs: targets.len(),
+                    active_sessions,
+                    refreshed_notice: Some(
+                        "目标标签页或运行中会话已变化，请重新核对后再确认关闭。".into(),
+                    ),
+                    focus_requested: true,
+                });
+                return;
+            }
+        } else if !matches!(scope, cshell_ui::TabCloseScope::Disconnected(_)) && active_sessions > 0
+        {
+            self.pending_paste = None;
+            self.pending_batch_close_confirm = Some(snapshot);
+            self.view_model.confirm_batch_close = Some(cshell_ui::BatchCloseConfirmState {
+                scope,
+                title: Self::batch_close_dialog_title(scope).into(),
+                total_tabs: targets.len(),
+                active_sessions,
+                refreshed_notice: None,
+                focus_requested: true,
+            });
+            return;
+        }
+        if let Some(keep_tab) = keep {
+            self.workspace.select(keep_tab);
+        }
+        self.start_closing_workspace_tabs(targets);
+    }
+
+    fn start_closing_workspace_tabs(&mut self, targets: Vec<cshell_domain::TabId>) {
+        self.view_model.confirm_batch_close = None;
+        self.pending_batch_close_confirm = None;
+        self.pending_paste = None;
+        let mut seen = std::collections::BTreeSet::new();
+        for tab in targets {
+            if seen.insert(tab)
+                && self.workspace.window_of_tab(tab) == Some(self.workspace.window_id)
+            {
+                self.pending_close_tabs.push_back(tab);
+            }
+        }
+        let _ = self.advance_pending_close_tabs(true);
+    }
+
+    fn advance_pending_close_tabs(&mut self, reconcile_after: bool) -> bool {
+        let mut removed_any = false;
+        while self.closing_workspace_tab.is_none() {
+            let Some(tab) = self.pending_close_tabs.pop_front() else {
+                break;
+            };
+            if self.workspace.window_of_tab(tab) != Some(self.workspace.window_id) {
+                continue;
+            }
+            if let Some(id) = self.workspace.sessions.get(&tab).copied() {
+                if let Some(connection_id) = self.submit_tab_session_close(tab, id) {
+                    self.closing_workspace_tab = Some(PendingWorkspaceTabClose {
+                        tab,
+                        session: id,
+                        connection_id,
+                    });
+                    self.pending_paste = None;
+                    break;
+                }
+                self.pending_close_tabs.clear();
+                self.view_model.input_warning =
+                    Some("未能提交关闭请求，请等待当前操作完成后重试。".into());
+                break;
+            }
+            self.workspace.remove(tab);
+            self.discard_closed_tab_view(tab);
+            removed_any = true;
+        }
+        if removed_any && reconcile_after && self.closing_workspace_tab.is_none() {
+            if let Some(next) = self.workspace.active() {
+                self.activate_workspace_tab(next);
+            } else {
+                self.current_workspace_tab = None;
+                self.view_model.selected = None;
+                self.terminal_surface = Default::default();
+            }
+            self.refresh_workspace_tabs();
+            self.ensure_metadata_connection();
+        }
+        removed_any
+    }
+
+    fn poll_closing_workspace_tab(&mut self) -> (bool, bool) {
+        let Some(pending) = self.closing_workspace_tab else {
+            return (false, false);
+        };
+        let Some(close_view) = self.daemon_view_by_id(pending.connection_id) else {
+            self.closing_workspace_tab = None;
+            self.pending_close_tabs.clear();
+            self.view_model.input_warning = Some("关闭会话的连接已断开，请重试。".into());
+            if let Some(next) = self.workspace.active() {
+                self.resume_workspace_tab_runtime(next);
+            }
+            self.refresh_workspace_tabs();
+            return (true, false);
+        };
+        if close_view.close_pending.is_none()
+            && let Some(error) = &close_view.close_error
+        {
+            self.closing_workspace_tab = None;
+            self.pending_close_tabs.clear();
+            self.finish_closing_connection(pending.connection_id);
+            self.view_model.input_warning = Some(error.clone());
+            if let Some(next) = self.workspace.active() {
+                self.resume_workspace_tab_runtime(next);
+            }
+            self.refresh_workspace_tabs();
+            return (true, false);
+        }
+        if close_view.closed_session == Some(pending.session) {
+            let paused = !self.workspace.writable
+                || self
+                    .workspace_connection
+                    .as_ref()
+                    .is_some_and(|connection| connection.view().paused);
+            if paused {
+                // Terminating a process is independent of autosave. Preserve
+                // the saved placeholder until layout editing becomes writable.
+                self.workspace.sessions.remove(&pending.tab);
+            } else {
+                self.workspace.remove(pending.tab);
+            }
+            self.forget_closed_session(pending.session);
+            self.closing_workspace_tab = None;
+            self.discard_closed_tab_view(pending.tab);
+            if paused {
+                self.pending_close_tabs.clear();
+            } else if !self.pending_close_tabs.is_empty() {
+                let _ = self.advance_pending_close_tabs(false);
+            }
+            self.finish_closing_connection(pending.connection_id);
+            if self.closing_workspace_tab.is_none() {
+                if let Some(next) = self.workspace.active() {
+                    self.resume_workspace_tab_runtime(next);
+                } else {
+                    self.current_workspace_tab = None;
+                    self.view_model.selected = None;
+                    self.terminal_surface = Default::default();
+                }
+            }
+            self.refresh_workspace_tabs();
+            self.ensure_metadata_connection();
+            return (true, true);
+        }
+        (false, false)
     }
 
     fn close_workspace_tab(&mut self, tab: cshell_domain::TabId) {
@@ -1346,17 +2412,21 @@ impl DesktopApp {
         {
             return;
         }
-        if self.workspace.pending_launch.is_some() {
+        if self.workspace.pending_launch.is_some()
+            || self.closing_workspace_tab.is_some()
+            || !self.pending_close_tabs.is_empty()
+        {
             return;
         }
+        self.view_model.confirm_batch_close = None;
+        self.pending_batch_close_confirm = None;
         if let Some(id) = self.workspace.sessions.get(&tab).copied() {
-            self.ensure_metadata_connection();
-            if self
-                .daemon
-                .as_ref()
-                .is_some_and(|daemon| daemon.terminate_observed_session(id))
-            {
-                self.closing_workspace_tab = Some(tab);
+            if let Some(connection_id) = self.submit_tab_session_close(tab, id) {
+                self.closing_workspace_tab = Some(PendingWorkspaceTabClose {
+                    tab,
+                    session: id,
+                    connection_id,
+                });
                 self.pending_paste = None;
             } else {
                 self.view_model.input_warning =
@@ -1407,7 +2477,7 @@ impl DesktopApp {
             .collect();
         for tab in hidden {
             if let Some(connection) = self.pane_daemons.remove(&tab) {
-                connection.retire();
+                self.retire_or_keep_closing_daemon(connection);
             }
         }
         // Keep one IPC attachment per open tab, including hidden recipients and
@@ -1437,12 +2507,24 @@ impl DesktopApp {
             }
         }
         for (tab, connection) in &self.pane_daemons {
+            let view = connection.view();
+            if let (Some(id), Some(target)) = (view.session_id, view.session_local_target.as_ref())
+                && self.workspace.sessions.get(tab).copied() == Some(id)
+                && !target.program.trim().is_empty()
+            {
+                self.session_local_programs.insert(
+                    id,
+                    SessionLocalTarget {
+                        program: target.program.clone(),
+                        wsl_distro: target.wsl_distro.clone(),
+                    },
+                );
+            }
             // Hidden workers retain one latest snapshot for activity and fast
             // activation; only visible panes need surface updates and redraws.
             if !visible.contains(tab) {
                 continue;
             }
-            let view = connection.view();
             if view.session_id != self.workspace.sessions.get(tab).copied() {
                 continue;
             }
@@ -1464,56 +2546,27 @@ impl DesktopApp {
             }
         }
         let view = self.daemon.as_ref().map(DesktopDaemonConnection::view);
-        if let Some(view) = view {
-            if self.finish_cancelled_launch(&view) {
+        if let Some(view) = &view {
+            changed |= self.sync_daemon_local_shell_capability(view);
+            if self.finish_cancelled_launch(view) {
                 return true;
             }
             if self.ssh_control.is_some() {
-                self.poll_ssh_control(&view);
+                self.poll_ssh_control(view);
                 return true;
             }
-            changed |= self.sync_termination(&view);
-            changed |= self.sync_opened_sessions(&view);
-            if self.closing_workspace_tab.is_some()
-                && view.close_pending.is_none()
-                && let Some(error) = &view.close_error
-            {
-                self.closing_workspace_tab = None;
-                self.view_model.input_warning = Some(error.clone());
-                changed = true;
-            }
-            if !view.session_opening && !view.connected && self.workspace.pending_launch.is_some() {
-                self.workspace.pending_launch = None;
-                self.pending_terminal_context = None;
-            }
-            if let Some(tab) = self.closing_workspace_tab
-                && view.closed_session == self.workspace.sessions.get(&tab).copied()
-            {
-                let paused = !self.workspace.writable
-                    || self
-                        .workspace_connection
-                        .as_ref()
-                        .is_some_and(|connection| connection.view().paused);
-                if paused {
-                    // Terminating a process is independent of autosave. Preserve
-                    // the saved placeholder until layout editing becomes writable.
-                    self.workspace.sessions.remove(&tab);
-                } else {
-                    self.workspace.remove(tab);
-                }
-                self.discard_closed_tab_view(tab);
-                self.closing_workspace_tab = None;
-                if let Some(next) = self.workspace.active() {
-                    self.resume_workspace_tab_runtime(next);
-                } else {
-                    self.current_workspace_tab = None;
-                    self.view_model.selected = None;
-                    self.terminal_surface = Default::default();
-                }
-                self.refresh_workspace_tabs();
-                self.ensure_metadata_connection();
-                return true;
-            }
+        }
+        changed |= self.sync_termination();
+        if let Some(view) = &view {
+            changed |= self.sync_opened_sessions(view);
+            changed |= self.clear_failed_pending_launch(view);
+        }
+        let (close_changed, close_completed) = self.poll_closing_workspace_tab();
+        changed |= close_changed;
+        if close_completed {
+            return true;
+        }
+        if let Some(view) = self.daemon.as_ref().map(DesktopDaemonConnection::view) {
             // Removing a retained session without a workspace tab must not leave
             // the previously active terminal detached from its existing process.
             if let Some(closed) = view.closed_session
@@ -1529,8 +2582,10 @@ impl DesktopApp {
             }
             if view.closed_session.is_some()
                 && self.closing_workspace_tab.is_none()
+                && !self.view_model.terminate_pending
                 && self.current_workspace_tab.is_none()
                 && let Some(daemon) = &self.daemon
+                && !self.is_active_close_connection(daemon.id())
             {
                 daemon.detach_for_placeholder();
             }
@@ -1569,29 +2624,36 @@ impl DesktopApp {
                         .and_then(|t| self.workspace.sessions.get(&t))
                         .is_some_and(|bound| *bound == id);
                 if should_observe {
-                    let profile = view
-                        .sessions
-                        .as_ref()
-                        .and_then(|sessions| {
-                            sessions
-                                .iter()
-                                .find(|s| s.session_id == id.as_uuid().as_bytes())
-                        })
+                    let summary = view.sessions.as_ref().and_then(|sessions| {
+                        sessions
+                            .iter()
+                            .find(|s| s.session_id == id.as_uuid().as_bytes())
+                    });
+                    let profile = summary
                         .and_then(|s| s.profile_id.as_deref())
                         .and_then(|b| <[u8; 16]>::try_from(b).ok())
                         .map(cshell_domain::ProfileId::from_bytes)
                         .or(view.session_profile_id);
+                    let daemon_local_target = summary
+                        .and_then(|s| s.local_target.as_ref())
+                        .or(view.session_local_target.as_ref())
+                        .cloned();
                     let before = self.workspace.document.clone();
                     let previous_session = self
                         .current_workspace_tab
                         .and_then(|t| self.workspace.sessions.get(&t))
                         .copied();
-                    if let Some(tab) = self.workspace.observe(
-                        id,
-                        profile,
-                        view.session_title.unwrap_or("Terminal".into()),
-                    ) {
+                    let observed_title = view.session_title.unwrap_or_else(|| "Terminal".into());
+                    if let Some(tab) = self.workspace.observe(id, profile, observed_title.clone()) {
                         self.switch_tab_view(tab);
+                        self.record_observed_local_session_program(
+                            tab,
+                            id,
+                            profile,
+                            &observed_title,
+                            daemon_local_target.as_ref(),
+                        );
+                        changed |= self.commit_pending_preferred_local_shell(tab, profile);
                         if let Some(report) = self.pending_terminal_context.take()
                             && profile == Some(report.context.profile_id)
                             && !self.terminal_policy_panel.bind_launch(tab, id, report)
@@ -1694,6 +2756,296 @@ impl DesktopApp {
                 .record_input_omission(session, false);
         }
         submitted
+    }
+
+    fn is_ssh_workspace_tab(&self, tab: cshell_domain::TabId) -> bool {
+        if self.view_model.ssh_tab_states.contains_key(&tab) {
+            return true;
+        }
+        if self.workspace.sessions.get(&tab).is_some_and(|id| {
+            self.view_model.reusable_ssh_sessions.contains(id) || self.ssh_targets.contains_key(id)
+        }) {
+            return true;
+        }
+        self.workspace
+            .document
+            .bindings
+            .iter()
+            .find(|binding| binding.tab_id == tab)
+            .and_then(|binding| binding.profile_id)
+            .is_some_and(|profile_id| {
+                self.view_model
+                    .saved_ssh_profiles
+                    .iter()
+                    .any(|p| p.id == profile_id && p.kind == cshell_domain::ProfileKind::Ssh)
+                    || self
+                        .profiles
+                        .as_ref()
+                        .and_then(|profiles| profiles.view().catalog)
+                        .is_some_and(|catalog| {
+                            catalog.profiles.iter().any(|p| {
+                                p.id == profile_id && p.kind == cshell_domain::ProfileKind::Ssh
+                            })
+                        })
+            })
+    }
+
+    fn tab_daemon_view(
+        &self,
+        tab: cshell_domain::TabId,
+    ) -> Option<daemon_connection::DesktopDaemonView> {
+        if self.current_workspace_tab == Some(tab) {
+            self.daemon.as_ref().map(DesktopDaemonConnection::view)
+        } else {
+            self.pane_daemons
+                .get(&tab)
+                .or_else(|| self.sync_daemons.get(&tab))
+                .map(DesktopDaemonConnection::view)
+        }
+    }
+
+    fn tab_running_session(&self, tab: cshell_domain::TabId) -> Option<SessionId> {
+        let session = self.workspace.sessions.get(&tab).copied()?;
+        if self.is_tab_disconnected(tab) {
+            return None;
+        }
+        self.tab_daemon_view(tab)
+            .is_some_and(|view| {
+                view.connected && view.session_id == Some(session) && view.session_running
+            })
+            .then_some(session)
+    }
+
+    fn local_shell_dialect_and_distro_for_tab(
+        &self,
+        tab: Option<cshell_domain::TabId>,
+    ) -> (local_drop::LocalShellDialect, Option<String>) {
+        let binding = tab.and_then(|id| {
+            self.workspace
+                .document
+                .bindings
+                .iter()
+                .find(|binding| binding.tab_id == id)
+        });
+        let active_session = tab.and_then(|id| self.workspace.sessions.get(&id)).copied();
+        let tab_view = tab.and_then(|id| self.tab_daemon_view(id));
+        let session_target = active_session.and_then(|session| {
+            self.session_local_programs
+                .get(&session)
+                .cloned()
+                .or_else(|| {
+                    let view = tab_view.as_ref()?;
+                    let target = view
+                        .sessions
+                        .as_ref()
+                        .and_then(|sessions| {
+                            sessions
+                                .iter()
+                                .find(|summary| summary.session_id == session.as_uuid().as_bytes())
+                        })
+                        .and_then(|summary| summary.local_target.as_ref())
+                        .or_else(|| {
+                            (view.session_id == Some(session))
+                                .then_some(view.session_local_target.as_ref())
+                                .flatten()
+                        })?;
+                    (!target.program.trim().is_empty()).then(|| SessionLocalTarget {
+                        program: target.program.clone(),
+                        wsl_distro: target.wsl_distro.clone(),
+                    })
+                })
+        });
+        if let Some(target) = session_target {
+            let dialect = local_drop::detect_shell_dialect(Some(&target.program), cfg!(windows));
+            let distro = (dialect == local_drop::LocalShellDialect::Wsl)
+                .then_some(target.wsl_distro)
+                .flatten();
+            return (dialect, distro);
+        }
+        // Only consult the mutable saved Profile when no live daemon session is attached yet.
+        // For an attached session whose launch metadata is absent (e.g. legacy daemon), never
+        // infer program or WSL distro from a saved Profile that may have been edited since launch.
+        let saved_local = active_session
+            .is_none()
+            .then(|| {
+                binding
+                    .and_then(|binding| binding.profile_id)
+                    .and_then(|profile_id| {
+                        self.profiles
+                            .as_ref()?
+                            .view()
+                            .catalog?
+                            .local_connections
+                            .into_iter()
+                            .find(|connection| connection.profile_id == profile_id)
+                    })
+            })
+            .flatten();
+        let wsl_distro = saved_local
+            .as_ref()
+            .and_then(|connection| local_drop::extract_wsl_distro_from_args(&connection.args));
+        let program = saved_local
+            .map(|connection| connection.program)
+            .filter(|program| !program.trim().is_empty())
+            .or_else(|| binding.and_then(|binding| binding.local_program.clone()))
+            .or_else(|| {
+                tab_view
+                    .and_then(|view| view.session_title)
+                    .and_then(|title| self.infer_local_program_from_title(&title))
+            })
+            .or_else(|| {
+                binding.and_then(|binding| self.infer_local_program_from_title(&binding.title))
+            })
+            .or_else(|| self.default_local_shell_program());
+        let dialect = local_drop::detect_shell_dialect(program.as_deref(), cfg!(windows));
+        let distro = (dialect == local_drop::LocalShellDialect::Wsl)
+            .then_some(wsl_distro)
+            .flatten();
+        (dialect, distro)
+    }
+
+    #[cfg(test)]
+    fn local_shell_dialect_for_tab(
+        &self,
+        tab: Option<cshell_domain::TabId>,
+    ) -> local_drop::LocalShellDialect {
+        self.local_shell_dialect_and_distro_for_tab(tab).0
+    }
+
+    fn submit_local_drop_paste(
+        &mut self,
+        expected_tab: cshell_domain::TabId,
+        expected_session: SessionId,
+        text: String,
+    ) -> bool {
+        self.clear_clipboard_selection();
+        self.return_to_live_terminal();
+        if self.host_panel.open || self.task_panel.open {
+            return false;
+        }
+        if self.current_workspace_tab != Some(expected_tab)
+            || self.is_ssh_workspace_tab(expected_tab)
+            || self.active_terminal_session_id() != Some(expected_session)
+        {
+            self.view_model.input_warning =
+                Some("目标本地终端已变化或无法激活，拖入路径未发送".to_owned());
+            return false;
+        }
+        let submitted = self.daemon.as_ref().is_some_and(|daemon| {
+            daemon.send_input(InputAction::Paste {
+                text,
+                bracketed: true,
+            })
+        });
+        if submitted {
+            self.terminal_tools_panel
+                .record_input_omission(expected_session, false);
+            self.view_model.input_warning = None;
+            self.cursor_blink.note_activity(std::time::Instant::now());
+            self.egui_context.memory_mut(|m| {
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
+                }
+            });
+            if let Some(sync) = &self.sync_input {
+                sync.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .focus_terminal();
+            }
+        } else {
+            self.view_model.input_warning =
+                Some("终端未连接或输入队列已满，拖入路径未发送".to_owned());
+            tracing::warn!("local drop path paste was not accepted by the daemon client");
+        }
+        submitted
+    }
+
+    fn handle_local_terminal_drop(
+        &mut self,
+        target_tab: Option<cshell_domain::TabId>,
+        dialect: local_drop::LocalShellDialect,
+        wsl_distro: Option<&str>,
+        paths: &[std::path::PathBuf],
+        blocked: bool,
+        scale: f32,
+    ) -> bool {
+        if blocked {
+            self.view_model.input_warning =
+                Some("请先关闭当前打开的对话框或面板，再拖入路径".to_owned());
+            return false;
+        }
+        let Some(tab) = target_tab else {
+            self.view_model.input_warning =
+                Some("当前没有可用的本地终端，拖入路径未发送".to_owned());
+            return false;
+        };
+        if self.is_ssh_workspace_tab(tab) {
+            return false;
+        }
+        let Some(expected_session) = self.tab_running_session(tab) else {
+            self.view_model.input_warning =
+                Some("当前本地终端未运行，请先重新打开终端后再拖入路径".to_owned());
+            return false;
+        };
+        if self.view_model.ssh_control_busy {
+            self.view_model.input_warning =
+                Some("当前有会话操作正在进行，拖入路径未发送".to_owned());
+            return false;
+        }
+        if Some(tab) != self.current_workspace_tab {
+            self.activate_workspace_tab(tab);
+            if self.current_workspace_tab != Some(tab)
+                || self.active_terminal_session_id() != Some(expected_session)
+            {
+                self.view_model.input_warning = Some(
+                    "无法切换到目标本地分屏（工作区布局可能已暂停或正忙），拖入路径未发送"
+                        .to_owned(),
+                );
+                return false;
+            }
+            if let Some(pane) = self
+                .view_model
+                .pane_views
+                .iter()
+                .find(|pane| pane.tab_id == Some(tab))
+            {
+                self.terminal_viewport =
+                    Some(TerminalViewport::from_logical_rect(pane.rect, scale));
+            }
+        } else if self.active_terminal_session_id() != Some(expected_session) {
+            self.view_model.input_warning =
+                Some("当前本地终端会话已变化，拖入路径未发送".to_owned());
+            return false;
+        }
+        let formatted =
+            match local_drop::format_dropped_paths_for_target(paths, dialect, wsl_distro) {
+                Ok(formatted) => formatted,
+                Err(error) => {
+                    self.view_model.input_warning = Some(error);
+                    return false;
+                }
+            };
+        if formatted.requires_review {
+            let session_title = self
+                .view_model
+                .sessions
+                .iter()
+                .find(|s| s.id == expected_session)
+                .map_or_else(|| expected_session.to_string(), |s| s.title.clone());
+            self.terminal_clipboard
+                .review
+                .reset_for_drop(formatted.cmd_expansion);
+            self.pending_paste = Some(PendingPaste {
+                text: formatted.text,
+                session_id: expected_session,
+                session_title,
+                local_only: true,
+                target_tab: Some(tab),
+            });
+            self.view_model.input_warning = None;
+            return true;
+        }
+        self.submit_local_drop_paste(tab, expected_session, formatted.text)
     }
 
     fn refresh_tab_activity(&mut self) -> bool {
@@ -1934,9 +3286,13 @@ impl ApplicationHandler<DesktopEvent> for DesktopApp {
                 }
                 self.egui_state = Some(egui_state);
                 cshell_ui::install_workbench_style(&self.egui_context);
-                self.last_renderer_attempt = Some(std::time::Instant::now());
+                let now = std::time::Instant::now();
+                self.last_renderer_attempt = Some(now);
                 match initialize_renderer(Arc::clone(&window), false) {
-                    Ok(renderer) => self.renderer = Some(renderer),
+                    Ok(renderer) => {
+                        self.renderer_recovery.note_ready(now);
+                        self.renderer = Some(renderer);
+                    }
                     Err(error) => tracing::error!(%error, "cannot initialize terminal renderer"),
                 }
                 window.set_visible(true);
@@ -1962,6 +3318,7 @@ impl ApplicationHandler<DesktopEvent> for DesktopApp {
         }
         match event.window_event {
             egui_winit::accesskit_winit::WindowEvent::InitialTreeRequested => {
+                self.terminal_accessibility.invalidate();
                 self.egui_context.enable_accesskit();
             }
             egui_winit::accesskit_winit::WindowEvent::ActionRequested(request) => {
@@ -1975,7 +3332,7 @@ impl ApplicationHandler<DesktopEvent> for DesktopApp {
                     && !self.terminal_policy_panel.open
                     && !self.workspace_recovery_panel.open
                     && !self.view_model.help_open()
-                    && !self.view_model.confirm_terminate
+                    && !self.view_model.confirm_open()
                     && !self.view_model.tab_navigator.open
                 {
                     self.egui_context.memory_mut(|memory| {
@@ -2141,9 +3498,26 @@ impl ApplicationHandler<DesktopEvent> for DesktopApp {
             }
 
             redraw_needed |= self.update_profile_themes(&view);
+            self.profile_panel
+                .set_preferred_local_shell(self.view_model.preferred_local_shell.clone());
             redraw_needed |= self.profile_panel.sync(&view);
+            if let Some(profile_id) = self.profile_panel.take_ready_to_open() {
+                self.view_model.menu_command =
+                    Some(WorkbenchMenuCommand::OpenSavedProfile(profile_id));
+                redraw_needed = true;
+            }
             if self.saved_profiles_generation != Some(view.generation) {
                 self.saved_profiles_generation = Some(view.generation);
+                let local_shells: Vec<_> = view
+                    .local_shells
+                    .iter()
+                    .map(|shell| cshell_ui::LocalShellOptionViewModel {
+                        name: shell.name.clone(),
+                        program: shell.program.clone(),
+                    })
+                    .collect();
+                redraw_needed |= self.view_model.local_shells != local_shells;
+                self.view_model.local_shells = local_shells;
                 self.view_model.profile_folders = view
                     .catalog
                     .as_ref()
@@ -2162,7 +3536,17 @@ impl ApplicationHandler<DesktopEvent> for DesktopApp {
                                             .find(|c| c.profile_id == profile.id)?;
                                         ssh_session_controls::configured_target(connection)
                                     }
-                                    cshell_domain::ProfileKind::Local => "本地终端".to_owned(),
+                                    cshell_domain::ProfileKind::Local => catalog
+                                        .local_connections
+                                        .iter()
+                                        .find(|c| c.profile_id == profile.id)
+                                        .and_then(|c| {
+                                            std::path::Path::new(&c.program)
+                                                .file_name()
+                                                .and_then(|name| name.to_str())
+                                                .map(str::to_owned)
+                                        })
+                                        .unwrap_or_else(|| "本地终端".to_owned()),
                                 };
                                 Some(cshell_ui::SavedSshProfileViewModel {
                                     id: profile.id,
@@ -2230,20 +3614,26 @@ impl ApplicationHandler<DesktopEvent> for DesktopApp {
                 .is_none_or(|attempt| attempt.elapsed() >= std::time::Duration::from_secs(2))
             && let Some(window) = &self.window
         {
-            self.last_renderer_attempt = Some(std::time::Instant::now());
-            match initialize_renderer(Arc::clone(window), self.renderer_recovering) {
+            let attempt_now = std::time::Instant::now();
+            self.last_renderer_attempt = Some(attempt_now);
+            let was_recovering = self.renderer_recovery.is_recovering();
+            let prefer_software = self
+                .renderer_recovery
+                .prefer_software(self.window_e2e.is_some());
+            match initialize_renderer(Arc::clone(window), prefer_software) {
                 Ok(renderer) => {
                     self.renderer_needs_font_upload = true;
-                    if self.renderer_recovering
-                        && let Some(e2e) = &mut self.window_e2e
-                    {
+                    if was_recovering && let Some(e2e) = &mut self.window_e2e {
                         e2e.note_renderer_recovered(renderer.is_cpu_adapter());
                     }
-                    self.renderer_recovering = false;
+                    self.renderer_recovery.note_ready(attempt_now);
                     self.renderer = Some(renderer);
                     redraw_needed = true;
                 }
-                Err(error) => tracing::error!(%error, "terminal renderer recovery failed"),
+                Err(error) => {
+                    self.renderer_recovery.note_recovery_init_failure();
+                    tracing::error!(%error, "terminal renderer recovery failed");
+                }
             }
         }
         self.refresh_history_drag(self.terminal_selecting);
@@ -2388,8 +3778,9 @@ impl ApplicationHandler<DesktopEvent> for DesktopApp {
             || self.host_panel.open
             || self.task_panel.open
             || self.view_model.help_open()
-            || self.view_model.confirm_terminate
+            || self.view_model.confirm_open()
             || self.view_model.tab_navigator.open
+            || self.pending_ambiguous_drop.is_some()
             || self.command_center.blocks_input();
         if let Some(sync) = &self.sync_input {
             sync.lock()
@@ -2497,6 +3888,17 @@ impl ApplicationHandler<DesktopEvent> for DesktopApp {
                 && terminal_scrollback::history_shortcut(event, self.modifiers,
                     self.terminal_scrollback || self.terminal_clipboard.snapshot.is_some()).is_some());
         let mut egui_consumed = false;
+        match &event {
+            WindowEvent::DroppedFile(_) => {
+                self.drop_position
+                    .capture(|| current_window_logical_cursor(&window));
+                window.request_redraw();
+            }
+            WindowEvent::HoveredFile(_) | WindowEvent::HoveredFileCancelled => {
+                window.request_redraw();
+            }
+            _ => {}
+        }
         if !terminal_key
             && !terminal_history_key
             && !terminal_wheel
@@ -2550,7 +3952,7 @@ impl ApplicationHandler<DesktopEvent> for DesktopApp {
             && !self.terminal_policy_panel.open
             && !self.workspace_recovery_panel.open
             && !self.view_model.help_open()
-            && !self.view_model.confirm_terminate
+            && !self.view_model.confirm_open()
             && !self.view_model.tab_navigator.open
             && matches!(
                 event,
@@ -2561,25 +3963,10 @@ impl ApplicationHandler<DesktopEvent> for DesktopApp {
                 } | WindowEvent::MouseWheel { .. }
             )
             && let Some(position) = self.cursor_position
+            && !self.focus_split_pane_for_pointer(position, window.scale_factor() as f32)
         {
-            let scale = window.scale_factor() as f32;
-            let logical = egui::pos2(position.x as f32 / scale, position.y as f32 / scale);
-            if let Some(pane) = self
-                .view_model
-                .pane_views
-                .iter()
-                .find(|p| p.rect.contains(logical))
-                .cloned()
-                && let Some(tab) = pane.tab_id
-                && Some(tab) != self.current_workspace_tab
-            {
-                self.activate_workspace_tab(tab);
-                let viewport = TerminalViewport::from_logical_rect(pane.rect, scale);
-                self.terminal_viewport = Some(viewport);
-                if let Some(renderer) = &self.renderer {
-                    self.viewport_rows = renderer.viewport_rows(viewport);
-                }
-            }
+            window.request_redraw();
+            return;
         }
         if let WindowEvent::CursorMoved { position, .. } = &event {
             self.cursor_position = Some(*position);
@@ -2751,7 +4138,7 @@ impl ApplicationHandler<DesktopEvent> for DesktopApp {
                 is_synthetic: false,
                 ..
             } if !self.view_model.help_open()
-                && !self.view_model.confirm_terminate
+                && !self.view_model.confirm_open()
                 && !self.view_model.tab_navigator.open
                 && !(self.profile_panel.is_dialog_open()
                     || self.zmodem.blocks_input()
@@ -2782,7 +4169,7 @@ impl ApplicationHandler<DesktopEvent> for DesktopApp {
                 ..
             } if self.terminal_search_open
                 && !self.view_model.help_open()
-                && !self.view_model.confirm_terminate
+                && !self.view_model.confirm_open()
                 && !self.view_model.tab_navigator.open
                 && event.state == ElementState::Pressed
                 && event.logical_key == Key::Named(NamedKey::Escape) =>
@@ -2840,7 +4227,7 @@ impl ApplicationHandler<DesktopEvent> for DesktopApp {
                 && !self.workspace_recovery_panel.open
                 && !self.ssh_provider_panel.open
                 && !self.view_model.help_open()
-                && !self.view_model.confirm_terminate
+                && !self.view_model.confirm_open()
                 && !self.view_model.tab_navigator.open =>
             {
                 if event.state == ElementState::Pressed
@@ -2906,10 +4293,19 @@ impl ApplicationHandler<DesktopEvent> for DesktopApp {
                 if let Some(e2e) = &mut self.window_e2e {
                     e2e.note_redraw(self.log_surface.is_some(), self.renderer.is_some());
                 }
+                let size = window.inner_size();
+                if size.width == 0 || size.height == 0 || window.is_minimized() == Some(true) {
+                    return;
+                }
                 let Some(egui_state) = &mut self.egui_state else {
                     return;
                 };
                 let raw_input = egui_state.take_egui_input(&window);
+                let drag_pointer = self.drop_position.take_for_frame(
+                    !raw_input.dropped_files.is_empty(),
+                    !raw_input.hovered_files.is_empty(),
+                    || current_window_logical_cursor(&window),
+                );
                 let mut terminal_rect = egui::Rect::NOTHING;
                 let scrollbar_state = self
                     .log_surface
@@ -2928,6 +4324,7 @@ impl ApplicationHandler<DesktopEvent> for DesktopApp {
                 let mut profile_command = None;
                 let mut clipboard_command = None;
                 let mut clipboard_action = None;
+                let mut pending_local_drop: Option<PendingLocalDrop> = None;
                 let sftp_session = self.active_terminal_session_id();
                 let tunnel_profile = sftp_session
                     .and_then(|session| self.daemon.as_ref()?.session_profile(session))
@@ -3001,7 +4398,7 @@ impl ApplicationHandler<DesktopEvent> for DesktopApp {
                                 || self.host_panel.open
                                 || self.task_panel.open
                                 || self.view_model.help_open()
-                                || self.view_model.confirm_terminate
+                                || self.view_model.confirm_open()
                                 || self.view_model.tab_navigator.open
                                 || self.command_center.blocks_input(),
                         );
@@ -3042,7 +4439,7 @@ impl ApplicationHandler<DesktopEvent> for DesktopApp {
                         && !self.workspace_recovery_panel.open
                         && !self.ssh_provider_panel.open
                         && !self.view_model.help_open()
-                        && !self.view_model.confirm_terminate
+                        && !self.view_model.confirm_open()
                         && !self.view_model.tab_navigator.open
                     {
                         egui::Panel::bottom("terminal-search-dock")
@@ -3170,47 +4567,218 @@ impl ApplicationHandler<DesktopEvent> for DesktopApp {
                         }
                     }
                     profile_command = self.profile_panel.draw(ui.ctx());
-                    let drop_rect = self
-                        .view_model
-                        .pane_views
-                        .iter()
-                        .find(|p| p.tab_id == self.current_workspace_tab)
-                        .map_or(terminal_rect, |p| p.rect);
-                    let drop_source = sftp_session.filter(|_| self.view_model.can_disconnect_ssh);
+                    let (hovered_files, dropped_files) = ui.ctx().input(|input| {
+                        (
+                            input.raw.hovered_files.clone(),
+                            input.raw.dropped_files.clone(),
+                        )
+                    });
+                    #[cfg(windows)]
+                    if !hovered_files.is_empty() {
+                        ui.ctx()
+                            .request_repaint_after(std::time::Duration::from_millis(33));
+                    }
                     let drop_blocked = self.profile_panel.is_dialog_open()
                         || (self.keyboard_auth.blocks_input() || jump_reuse_panel::active())
                         || self.zmodem.blocks_input()
                         || self.task_panel.open
-                        || self.view_model.confirm_terminate
+                        || self.host_panel.open
+                        || self.pending_paste.is_some()
+                        || self.pending_ambiguous_drop.is_some()
+                        || self.command_center.blocks_input()
+                        || self.view_model.help_open()
+                        || self.view_model.confirm_open()
                         || self.view_model.tab_navigator.open;
-                    let verification = drop_source
-                        .and_then(|s| self.daemon.as_ref()?.session_profile(s))
-                        .and_then(|id| {
-                            self.profiles
-                                .as_ref()?
-                                .view()
-                                .catalog?
-                                .ssh_connections
-                                .into_iter()
-                                .find(|p| p.profile_id == id)?
-                                .options
-                                .sftp_verification
-                        });
-                    let drop_route = drop_source.and_then(|id| {
-                        let tab = self.current_workspace_tab?;
-                        (self.workspace.sessions.get(&tab) == Some(&id)).then_some(())?;
-                        self.view_model.ssh_routes.get(&tab).map(String::as_str)
-                    });
-                    self.terminal_upload.drop_target(
-                        ui,
-                        drop_rect,
-                        drop_source.map(|id| (id, drop_route)),
-                        self.daemon_config
-                            .as_ref()
-                            .or(self.workspace_config.as_ref()),
-                        drop_blocked,
-                        verification,
-                    );
+                    match resolve_trusted_drop_pane(drag_pointer, &self.view_model.pane_views) {
+                        DropTargetResolution::Pane {
+                            rect: drop_rect,
+                            tab_id: drop_tab,
+                        } => {
+                            if let Some(local_tab) =
+                                drop_tab.filter(|tab| !self.is_ssh_workspace_tab(*tab))
+                            {
+                                let over = drag_pointer.is_some_and(|p| {
+                                    drop_rect.contains(p)
+                                        && ui.ctx().layer_id_at(p) == Some(ui.layer_id())
+                                });
+                                let (dialect, wsl_distro) =
+                                    self.local_shell_dialect_and_distro_for_tab(Some(local_tab));
+                                let switch_blocked = Some(local_tab) != self.current_workspace_tab
+                                    && (self.view_model.layout_paused
+                                        || self.workspace.pending_launch.is_some());
+                                let ready = self.tab_running_session(local_tab).is_some()
+                                    && !self.view_model.ssh_control_busy;
+                                if !hovered_files.is_empty() && over {
+                                    local_drop::draw_local_drop_overlay(
+                                        ui,
+                                        drop_rect,
+                                        dialect,
+                                        &hovered_files,
+                                        ready,
+                                        drop_blocked,
+                                        switch_blocked,
+                                    );
+                                }
+                                if !dropped_files.is_empty() && over {
+                                    let paths = dropped_files
+                                        .iter()
+                                        .map(|file| file.path().to_path_buf())
+                                        .collect();
+                                    pending_local_drop = Some(PendingLocalDrop {
+                                        tab: Some(local_tab),
+                                        dialect,
+                                        wsl_distro,
+                                        paths,
+                                        blocked: drop_blocked,
+                                    });
+                                }
+                            } else {
+                                let (drop_source, verification, drop_route) =
+                                    self.ssh_drop_target_info(drop_tab, sftp_session);
+                                self.terminal_upload.drop_target_with_pointer(
+                                    ui,
+                                    drop_rect,
+                                    drop_source.map(|id| (id, drop_route.as_deref())),
+                                    self.daemon_config
+                                        .as_ref()
+                                        .or(self.workspace_config.as_ref()),
+                                    drop_blocked,
+                                    verification,
+                                    drag_pointer,
+                                );
+                            }
+                        }
+                        DropTargetResolution::OutsidePanes => {
+                            // Trusted pointer landed on sidebar/toolbar/chrome; never route to any pane.
+                        }
+                        DropTargetResolution::UnknownLocation => {
+                            // Native drag coordinates are unavailable (e.g. macOS/Linux).
+                            // Never guess a focused SSH pane: require explicit target selection or cancel.
+                            if !hovered_files.is_empty() && !drop_blocked {
+                                local_drop::draw_ambiguous_drop_hover_notice(
+                                    ui,
+                                    terminal_rect,
+                                    &hovered_files,
+                                );
+                            }
+                            if !dropped_files.is_empty() {
+                                if drop_blocked {
+                                    self.view_model.input_warning =
+                                        Some("请先关闭当前打开的对话框或面板，再拖入文件".into());
+                                } else {
+                                    let paths: Vec<std::path::PathBuf> = dropped_files
+                                        .iter()
+                                        .map(|file| file.path().to_path_buf())
+                                        .collect();
+                                    if !paths.is_empty() {
+                                        self.pending_ambiguous_drop =
+                                            Some(PendingAmbiguousDrop { paths });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(pending) = self.pending_ambiguous_drop.take() {
+                        let mut keep = true;
+                        let mut chosen_local = None;
+                        let mut chosen_ssh = None;
+                        if ui.ctx().input(|input| input.key_pressed(egui::Key::Escape)) {
+                            keep = false;
+                        }
+                        let mut open = keep;
+                        if keep {
+                            egui::Window::new("选择文件拖放目标")
+                                .collapsible(false)
+                                .resizable(false)
+                                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                                .open(&mut open)
+                                .show(ui.ctx(), |ui| {
+                                    ui.set_min_width(360.0);
+                                    ui.label("当前系统未提供拖放落点坐标，为避免误发到错误终端或侧栏，请明确选择目标面板或取消：");
+                                    if let Some(summary) = local_drop::summarize_paths(&pending.paths) {
+                                        ui.weak(format!("待处理内容（{} 项）：{summary}", pending.paths.len()));
+                                    }
+                                    ui.separator();
+                                    let mut has_target = false;
+                                    for pane in &self.view_model.pane_views {
+                                        let Some(tab) = pane.tab_id else {
+                                            continue;
+                                        };
+                                        has_target = true;
+                                        let title = self
+                                            .workspace
+                                            .document
+                                            .bindings
+                                            .iter()
+                                            .find(|b| b.tab_id == tab)
+                                            .map_or("终端", |b| b.title.as_str());
+                                        let focused_suffix = if Some(tab) == self.current_workspace_tab {
+                                            "（当前聚焦）"
+                                        } else {
+                                            ""
+                                        };
+                                        if self.is_ssh_workspace_tab(tab) {
+                                            let (drop_source, verification, drop_route) =
+                                                self.ssh_drop_target_info(Some(tab), sftp_session);
+                                            let route_label = drop_route.as_deref().unwrap_or("SSH");
+                                            let enabled = drop_source.is_some();
+                                            let label = format!(
+                                                "上传文件到 SSH：{title}{focused_suffix} [{route_label}]"
+                                            );
+                                            if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+                                                chosen_ssh = Some((drop_source, verification, drop_route));
+                                                keep = false;
+                                            }
+                                        } else {
+                                            let (dialect, wsl_distro) =
+                                                self.local_shell_dialect_and_distro_for_tab(Some(tab));
+                                            let switch_blocked = Some(tab) != self.current_workspace_tab
+                                                && (self.view_model.layout_paused
+                                                    || self.workspace.pending_launch.is_some());
+                                            let ready = self.tab_running_session(tab).is_some()
+                                                && !self.view_model.ssh_control_busy
+                                                && !switch_blocked;
+                                            let label = format!(
+                                                "插入路径到本地终端：{title}{focused_suffix} [{}]",
+                                                dialect.label()
+                                            );
+                                            if ui.add_enabled(ready, egui::Button::new(label)).clicked() {
+                                                chosen_local = Some((tab, dialect, wsl_distro));
+                                                keep = false;
+                                            }
+                                        }
+                                    }
+                                    if !has_target {
+                                        ui.weak("当前窗口没有可接收拖放的运行中终端面板。");
+                                    }
+                                    ui.separator();
+                                    if ui.button("取消").clicked() {
+                                        keep = false;
+                                    }
+                                });
+                        }
+                        if let Some((tab, dialect, wsl_distro)) = chosen_local {
+                            pending_local_drop = Some(PendingLocalDrop {
+                                tab: Some(tab),
+                                dialect,
+                                wsl_distro,
+                                paths: pending.paths,
+                                blocked: false,
+                            });
+                        } else if let Some((drop_source, verification, drop_route)) = chosen_ssh {
+                            self.terminal_upload.submit_paths(
+                                &pending.paths,
+                                drop_source.map(|id| (id, drop_route.as_deref())),
+                                self.daemon_config
+                                    .as_ref()
+                                    .or(self.workspace_config.as_ref()),
+                                false,
+                                verification,
+                            );
+                        } else if keep && open {
+                            self.pending_ambiguous_drop = Some(pending);
+                        }
+                    }
                     self.terminal_upload.draw(ui.ctx());
                     if let Some((source, task)) = self.terminal_upload.take_open_directory() {
                         self.open_uploaded_directory(source, task);
@@ -3341,19 +4909,21 @@ impl ApplicationHandler<DesktopEvent> for DesktopApp {
                         && !self.workspace_recovery_panel.open
                         && !self.ssh_provider_panel.open
                         && !self.view_model.help_open()
-                        && !self.view_model.confirm_terminate
+                        && !self.view_model.confirm_open()
                         && !self.view_model.tab_navigator.open
                     {
-                        terminal_accessibility::add_terminal_node(
+                        self.terminal_accessibility.publish(
                             ui.ctx(),
                             terminal_rect,
+                            sftp_session,
                             self.terminal_surface.latest_snapshot().map(AsRef::as_ref),
                             self.terminal_decorations.selection,
+                            std::time::Instant::now(),
                         );
                     }
                     if let Some(pending) = &self.pending_paste
                         && !self.view_model.help_open()
-                        && !self.view_model.confirm_terminate
+                        && !self.view_model.confirm_open()
                         && !self.view_model.tab_navigator.open
                         && let Some(tab) = self.current_workspace_tab
                     {
@@ -3532,18 +5102,24 @@ impl ApplicationHandler<DesktopEvent> for DesktopApp {
                         || !matches!(
                             command,
                             WorkbenchMenuCommand::NewWorkspaceTab
+                                | WorkbenchMenuCommand::NewWorkspaceTabInGroup(_)
+                                | WorkbenchMenuCommand::OpenLocalShellIndex(_)
+                                | WorkbenchMenuCommand::OpenLocalShellInGroup(..)
                                 | WorkbenchMenuCommand::CloneWorkspaceSession(_)
                                 | WorkbenchMenuCommand::CloneSshChannel(_)
                                 | WorkbenchMenuCommand::NewWorkspaceWindow
                                 | WorkbenchMenuCommand::MoveTabToWindow(..)
                                 | WorkbenchMenuCommand::OpenWorkspaceTab(_)
                                 | WorkbenchMenuCommand::CloseWorkspaceTab(_)
+                                | WorkbenchMenuCommand::CloseWorkspaceTabs(_)
+                                | WorkbenchMenuCommand::ConfirmCloseWorkspaceTabs(_)
                                 | WorkbenchMenuCommand::MoveWorkspaceTab(..)
                                 | WorkbenchMenuCommand::MoveTabToGroup(..)
                                 | WorkbenchMenuCommand::SplitWorkspace(_)
                                 | WorkbenchMenuCommand::ResizeSplit(..)
                                 | WorkbenchMenuCommand::ReconnectNewShell
                                 | WorkbenchMenuCommand::OpenSavedProfile(_)
+                                | WorkbenchMenuCommand::OpenSavedProfileInGroup(..)
                                 | WorkbenchMenuCommand::DetachWorkspaceGroup
                                 | WorkbenchMenuCommand::CloseView
                         )
@@ -3820,10 +5396,55 @@ impl ApplicationHandler<DesktopEvent> for DesktopApp {
                         }
                         window.request_redraw();
                     }
+                    Some(WorkbenchMenuCommand::NewLocalProfile) => {
+                        self.profile_panel.set_preferred_local_shell(
+                            self.view_model.preferred_local_shell.clone(),
+                        );
+                        self.profile_panel.open_new_local_profile();
+                        if let Some(profiles) = &self.profiles {
+                            profiles.request(profile_connection::ProfileClientCommand::Refresh);
+                            if self.view_model.local_shells.is_empty() {
+                                profiles.request(
+                                    profile_connection::ProfileClientCommand::DiscoverLocalShells,
+                                );
+                            }
+                        }
+                        window.request_redraw();
+                    }
+                    Some(WorkbenchMenuCommand::RefreshLocalShells) => {
+                        if let Some(profiles) = &self.profiles {
+                            profiles.request(
+                                profile_connection::ProfileClientCommand::DiscoverLocalShells,
+                            );
+                        }
+                        window.request_redraw();
+                    }
+                    Some(WorkbenchMenuCommand::OpenLocalShellIndex(index)) => {
+                        if self.open_local_shell_index(index) {
+                            window.request_redraw();
+                        }
+                    }
+                    Some(WorkbenchMenuCommand::OpenLocalShellInGroup(index, group_id)) => {
+                        if self.open_local_shell_in_group(index, group_id) {
+                            window.request_redraw();
+                        }
+                    }
                     Some(WorkbenchMenuCommand::OpenSavedProfile(id)) => {
                         self.task_panel.close();
                         profile_command =
                             Some(profile_connection::ProfileClientCommand::OpenProfile(id));
+                    }
+                    Some(WorkbenchMenuCommand::OpenSavedProfileInGroup(id, group_id)) => {
+                        if (self.workspace_loaded || self.workspace_connection.is_none())
+                            && self.workspace.pending_launch.is_none()
+                            && self.closing_workspace_tab.is_none()
+                            && self.pending_close_tabs.is_empty()
+                            && self.workspace.focus_group(group_id)
+                        {
+                            self.task_panel.close();
+                            profile_command =
+                                Some(profile_connection::ProfileClientCommand::OpenProfile(id));
+                        }
                     }
                     Some(WorkbenchMenuCommand::EditSavedProfile(id)) => {
                         if self.profile_panel.open_profile_editor(id) {
@@ -3870,6 +5491,9 @@ impl ApplicationHandler<DesktopEvent> for DesktopApp {
                     Some(WorkbenchMenuCommand::MoveTabToWindow(tab, target)) => {
                         if self.workspace_loaded
                             && self.workspace.writable
+                            && self.workspace.pending_launch.is_none()
+                            && self.closing_workspace_tab.is_none()
+                            && self.pending_close_tabs.is_empty()
                             && self.workspace.move_to_window(tab, target)
                         {
                             self.transfer_to = Some((tab, target));
@@ -3895,22 +5519,10 @@ impl ApplicationHandler<DesktopEvent> for DesktopApp {
                         self.refresh_workspace_tabs();
                     }
                     Some(WorkbenchMenuCommand::NewWorkspaceTab) => {
-                        if self.workspace_loaded
-                            && self.workspace.pending_launch.is_none()
-                            && let Some(tab) = self.workspace.add(None, "Local shell".into())
-                        {
-                            self.switch_tab_view(tab);
-                            self.view_model.selected = None;
-                            self.workspace.pending_launch = Some(tab);
-                            if !self
-                                .daemon
-                                .as_ref()
-                                .is_some_and(DesktopDaemonConnection::new_default_shell)
-                            {
-                                self.workspace.pending_launch = None;
-                            }
-                            self.refresh_workspace_tabs();
-                        }
+                        self.new_workspace_tab();
+                    }
+                    Some(WorkbenchMenuCommand::NewWorkspaceTabInGroup(group_id)) => {
+                        self.new_workspace_tab_in_group(group_id);
                     }
                     Some(WorkbenchMenuCommand::CloneWorkspaceSession(source)) => {
                         self.clone_terminal_tab(source, false)
@@ -3919,29 +5531,18 @@ impl ApplicationHandler<DesktopEvent> for DesktopApp {
                         self.clone_terminal_tab(source, true)
                     }
                     Some(WorkbenchMenuCommand::OpenWorkspaceTab(tab)) => {
-                        if self.workspace.pending_launch.is_none()
-                            && let Some(binding) = self
-                                .workspace
-                                .document
-                                .bindings
-                                .iter()
-                                .find(|b| b.tab_id == tab)
-                                .cloned()
-                        {
-                            self.workspace.pending_launch = Some(tab);
-                            let accepted = self.daemon.as_ref().is_some_and(|daemon| {
-                                binding.profile_id.map_or_else(
-                                    || daemon.new_default_shell(),
-                                    |id| daemon.open_profile(id),
-                                )
-                            });
-                            if !accepted {
-                                self.workspace.pending_launch = None;
-                            }
-                        }
+                        self.open_workspace_tab(tab);
                     }
                     Some(WorkbenchMenuCommand::CloseWorkspaceTab(tab)) => {
                         self.close_workspace_tab(tab);
+                    }
+                    Some(WorkbenchMenuCommand::CloseWorkspaceTabs(scope)) => {
+                        self.request_close_workspace_tabs(scope, false);
+                        window.request_redraw();
+                    }
+                    Some(WorkbenchMenuCommand::ConfirmCloseWorkspaceTabs(scope)) => {
+                        self.request_close_workspace_tabs(scope, true);
+                        window.request_redraw();
                     }
                     Some(WorkbenchMenuCommand::MoveWorkspaceTab(tab, delta))
                         if self.workspace.pending_launch.is_none() =>
@@ -3951,6 +5552,9 @@ impl ApplicationHandler<DesktopEvent> for DesktopApp {
                     }
                     Some(WorkbenchMenuCommand::MoveWorkspaceTab(_, _)) => {}
                     None => {}
+                }
+                if self.view_model.confirm_batch_close.is_none() {
+                    self.pending_batch_close_confirm = None;
                 }
                 if let Some(report) = self.terminal_policy_panel.take_launch() {
                     // The normal workspace launch lifecycle owns the new tab and
@@ -3968,6 +5572,7 @@ impl ApplicationHandler<DesktopEvent> for DesktopApp {
                             self.terminal_scrollback = false;
                         } else {
                             self.workspace.pending_launch = None;
+                            self.pending_launch_local_program = None;
                         }
                     }
                 }
@@ -4005,6 +5610,7 @@ impl ApplicationHandler<DesktopEvent> for DesktopApp {
                                     self.terminal_scrollback = false;
                                 } else {
                                     self.workspace.pending_launch = None;
+                                    self.pending_launch_local_program = None;
                                     self.view_model.input_warning =
                                         Some("连接请求未提交，请等待当前操作完成后重试。".into());
                                 }
@@ -4023,6 +5629,7 @@ impl ApplicationHandler<DesktopEvent> for DesktopApp {
                                     self.terminal_scrollback = false;
                                 } else {
                                     self.workspace.pending_launch = None;
+                                    self.pending_launch_local_program = None;
                                     self.view_model.input_warning =
                                         Some("连接请求未提交，请等待当前操作完成后重试。".into());
                                 }
@@ -4071,7 +5678,7 @@ impl ApplicationHandler<DesktopEvent> for DesktopApp {
                     && !self.terminal_policy_panel.open
                     && !self.workspace_recovery_panel.open
                     && !self.view_model.help_open()
-                    && !self.view_model.confirm_terminate
+                    && !self.view_model.confirm_open()
                     && !self.view_model.tab_navigator.open
                     && self
                         .egui_context
@@ -4127,11 +5734,33 @@ impl ApplicationHandler<DesktopEvent> for DesktopApp {
                     if self.active_terminal_session_id() == Some(pending.session_id)
                         && self.terminal_clipboard.review.is_valid()
                     {
-                        self.submit_paste(pending.text, &window);
+                        if pending.local_only {
+                            if let Some(tab) = pending.target_tab {
+                                self.submit_local_drop_paste(tab, pending.session_id, pending.text);
+                            } else {
+                                self.view_model.input_warning =
+                                    Some("目标本地终端已变化，拖入路径未发送".to_owned());
+                            }
+                            window.request_redraw();
+                        } else {
+                            self.submit_paste(pending.text, &window);
+                        }
                     } else {
                         self.view_model.input_warning =
                             Some("目标已变化或预览已过期，请重新粘贴".to_owned());
                     }
+                }
+                if let Some(drop) = pending_local_drop {
+                    let scale = window.scale_factor() as f32;
+                    self.handle_local_terminal_drop(
+                        drop.tab,
+                        drop.dialect,
+                        drop.wsl_distro.as_deref(),
+                        &drop.paths,
+                        drop.blocked,
+                        scale,
+                    );
+                    window.request_redraw();
                 }
                 if close_search {
                     self.close_terminal_search();
@@ -4403,7 +6032,8 @@ impl ApplicationHandler<DesktopEvent> for DesktopApp {
                     Err(WindowRendererError::DeviceLost) => {
                         tracing::warn!("window rendering device was lost; recreating renderer");
                         self.renderer = None;
-                        self.renderer_recovering = true;
+                        self.renderer_recovery
+                            .note_failure(std::time::Instant::now());
                     }
                     Err(error) => {
                         if let Some(e2e) = &mut self.window_e2e {
@@ -4411,7 +6041,8 @@ impl ApplicationHandler<DesktopEvent> for DesktopApp {
                         }
                         tracing::error!(%error, "terminal frame rendering failed");
                         self.renderer = None;
-                        self.renderer_recovering = true;
+                        self.renderer_recovery
+                            .note_failure(std::time::Instant::now());
                     }
                 }
             }
@@ -4687,8 +6318,35 @@ fn matches_terminal_paste_shortcut(
                 && !modifiers.super_key()))
 }
 
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn current_window_logical_cursor(window: &Window) -> Option<egui::Pos2> {
+    use windows_sys::Win32::{Foundation::POINT, UI::WindowsAndMessaging::GetCursorPos};
+    let inner = window.inner_position().ok()?;
+    let mut point = POINT { x: 0, y: 0 };
+    // SAFETY: GetCursorPos writes screen coordinates into a valid stack POINT.
+    let ok = unsafe { GetCursorPos(&mut point) };
+    if ok == 0 {
+        return None;
+    }
+    let scale = window.scale_factor() as f32;
+    if scale <= 0.0 {
+        return None;
+    }
+    Some(egui::pos2(
+        (point.x - inner.x) as f32 / scale,
+        (point.y - inner.y) as f32 / scale,
+    ))
+}
+
+#[cfg(not(windows))]
+fn current_window_logical_cursor(_window: &Window) -> Option<egui::Pos2> {
+    None
+}
+
 fn requires_paste_confirmation(text: &str) -> bool {
-    text.chars().any(char::is_control)
+    cshell_application::SyncInputRisk::inspect_text(text).requires_confirmation()
+        || sync_input::compose::has_truncated_preview_line(text)
 }
 
 fn decide_terminal_paste(text: Option<String>) -> Result<PasteDecision, String> {
@@ -4790,7 +6448,7 @@ impl DesktopApp {
             && !self.workspace_recovery_panel.open
             && !self.ssh_provider_panel.open
             && !self.view_model.help_open()
-            && !self.view_model.confirm_terminate
+            && !self.view_model.confirm_open()
             && !self.view_model.tab_navigator.open
             && !self.sync_blocks_input()
     }
@@ -5034,6 +6692,15 @@ fn initialize_renderer(
     Ok(runtime.block_on(WindowRenderer::new(window))?)
 }
 
+type TransferredTabViews = std::collections::BTreeMap<
+    cshell_domain::TabId,
+    (
+        CachedTabView,
+        Option<DesktopDaemonConnection>,
+        Option<(SessionId, SessionLocalTarget)>,
+    ),
+>;
+
 #[derive(Default)]
 struct DesktopWindows {
     primary: DesktopApp,
@@ -5047,6 +6714,9 @@ impl DesktopWindows {
         document: cshell_domain::WorkspaceDocument,
         sessions: std::collections::BTreeMap<cshell_domain::TabId, SessionId>,
     ) {
+        self.primary
+            .session_local_programs
+            .retain(|id, _| sessions.values().any(|session| session == id));
         if self.primary.workspace.document != document
             || self.primary.workspace.sessions != sessions
         {
@@ -5058,6 +6728,9 @@ impl DesktopWindows {
             }
         }
         for child in self.others.values_mut() {
+            child
+                .session_local_programs
+                .retain(|id, _| sessions.values().any(|session| session == id));
             if child.workspace.document != document || child.workspace.sessions != sessions {
                 child.workspace.document.clone_from(&document);
                 child.workspace.sessions.clone_from(&sessions);
@@ -5069,13 +6742,7 @@ impl DesktopWindows {
         }
     }
 
-    fn distribute_views(
-        &mut self,
-        mut views: std::collections::BTreeMap<
-            cshell_domain::TabId,
-            (CachedTabView, Option<DesktopDaemonConnection>),
-        >,
-    ) {
+    fn distribute_views(&mut self, mut views: TransferredTabViews) {
         for app in std::iter::once(&mut self.primary).chain(self.others.values_mut()) {
             let tabs = views
                 .keys()
@@ -5089,10 +6756,13 @@ impl DesktopWindows {
                         idle.retire();
                     }
                 }
-                if let Some((view, connection)) = views.remove(&tab) {
+                if let Some((view, connection, local_target)) = views.remove(&tab) {
                     app.cached_tab_views.insert(tab, view);
                     if let Some(connection) = connection {
                         app.pane_daemons.insert(tab, connection);
+                    }
+                    if let Some((session, target)) = local_target {
+                        app.session_local_programs.insert(session, target);
                     }
                 }
             }
@@ -5104,7 +6774,7 @@ impl DesktopWindows {
         }
         // A native window may be unavailable. Retiring a view leaves its daemon
         // process alive; the saved layout/runtime identity stays available.
-        for (_, (_, connection)) in views {
+        for (_, (_, connection, _)) in views {
             if let Some(connection) = connection {
                 connection.retire();
             }
@@ -5131,7 +6801,9 @@ impl DesktopWindows {
         };
         let mut views = std::collections::BTreeMap::new();
         for tab in tabs {
-            views.insert(tab, source.take_tab_for_transfer(tab));
+            let local_target = source.take_session_local_target(tab);
+            let (view, connection) = source.take_tab_for_transfer(tab);
+            views.insert(tab, (view, connection, local_target));
         }
         let document = source.workspace.document.clone();
         let sessions = source.workspace.sessions.clone();
@@ -5156,7 +6828,9 @@ impl DesktopWindows {
             || std::iter::once(&self.primary)
                 .chain(self.others.values())
                 .any(|app| {
-                    app.workspace.pending_launch.is_some() || app.closing_workspace_tab.is_some()
+                    app.workspace.pending_launch.is_some()
+                        || app.closing_workspace_tab.is_some()
+                        || !app.pending_close_tabs.is_empty()
                 })
         {
             self.primary.workspace_layout_error = Some(
@@ -5189,14 +6863,18 @@ impl DesktopWindows {
                 .filter(|tab| app.workspace.window_of_tab(*tab) == Some(app.workspace.window_id))
                 .collect::<Vec<_>>();
             for tab in tabs {
-                let view = app.take_tab_for_transfer(tab);
+                let local_target = app.take_session_local_target(tab);
+                let (view, connection) = app.take_tab_for_transfer(tab);
                 if receipt.plan.retain_tabs.contains(&tab) {
-                    views.insert(tab, view);
-                } else if let Some(connection) = view.1 {
+                    views.insert(tab, (view, connection, local_target));
+                } else if let Some(connection) = connection {
                     connection.retire();
                 }
             }
             if let Some(connection) = app.daemon.take() {
+                connection.retire();
+            }
+            if let Some(connection) = app.closing_daemon.take() {
                 connection.retire();
             }
             for (_, connection) in std::mem::take(&mut app.pane_daemons) {
@@ -5214,6 +6892,16 @@ impl DesktopWindows {
             app.pending_tab = None;
             app.pending_paste = None;
             app.pending_terminal_context = None;
+            app.pending_preferred_local_shell = None;
+            app.pending_launch_local_program = None;
+            app.session_local_programs
+                .retain(|id, _| sessions.values().any(|session| session == id));
+            app.closing_workspace_tab = None;
+            app.terminate_connection_id = None;
+            app.pending_close_tabs.clear();
+            app.pending_batch_close_confirm = None;
+            app.view_model.confirm_batch_close = None;
+            app.view_model.disconnected_tabs.clear();
             app.cached_tab_views.clear();
             app.workspace_layout_error = None;
             app.last_sync_view = None;
@@ -5224,6 +6912,7 @@ impl DesktopWindows {
             app.terminal_scrollback = false;
             app.log_decorations = Default::default();
             app.view_model.daemon_connected = false;
+            app.view_model.discovered_local_shell_supported = None;
             app.view_model.can_reconnect_ssh = false;
             app.view_model.selected = None;
         }
@@ -5364,7 +7053,9 @@ impl DesktopWindows {
         let busy = std::iter::once(&self.primary)
             .chain(self.others.values())
             .any(|app| {
-                app.workspace.pending_launch.is_some() || app.closing_workspace_tab.is_some()
+                app.workspace.pending_launch.is_some()
+                    || app.closing_workspace_tab.is_some()
+                    || !app.pending_close_tabs.is_empty()
             });
         let mut available = Vec::new();
         if self.primary.window.is_some() {
@@ -5400,6 +7091,7 @@ impl DesktopWindows {
         } else {
             return;
         };
+        let local_target = source.take_session_local_target(tab);
         let (view, connection) = source.take_tab_for_transfer(tab);
         let next = source.workspace.active();
         if let Some(next) = next {
@@ -5422,6 +7114,9 @@ impl DesktopWindows {
             if let Some(connection) = connection {
                 target.pane_daemons.insert(tab, connection);
             }
+            if let Some((session, local)) = local_target {
+                target.session_local_programs.insert(session, local);
+            }
             target.activate_workspace_tab(tab);
             if let Some(window) = &target.window {
                 window.request_redraw();
@@ -5438,6 +7133,9 @@ impl DesktopWindows {
         if let Some(connection) = child.daemon.take() {
             connection.retire();
         }
+        if let Some(connection) = child.closing_daemon.take() {
+            connection.retire();
+        }
         for (_, connection) in std::mem::take(&mut child.pane_daemons) {
             connection.retire();
         }
@@ -5448,14 +7146,111 @@ impl DesktopWindows {
 }
 
 impl DesktopApp {
+    fn ssh_drop_target_info(
+        &self,
+        drop_tab: Option<cshell_domain::TabId>,
+        sftp_session: Option<SessionId>,
+    ) -> (
+        Option<SessionId>,
+        Option<cshell_domain::SftpVerification>,
+        Option<String>,
+    ) {
+        let drop_source = if drop_tab == self.current_workspace_tab {
+            sftp_session.filter(|_| self.view_model.can_disconnect_ssh)
+        } else {
+            drop_tab.and_then(|tab| {
+                (self.view_model.ssh_tab_states.get(&tab).copied()
+                    == Some(cshell_ui::SshConnectionState::Connected)
+                    && !self.view_model.ssh_control_busy)
+                    .then(|| self.tab_running_session(tab))
+                    .flatten()
+            })
+        };
+        let drop_profile = drop_tab
+            .and_then(|tab| {
+                self.workspace
+                    .document
+                    .bindings
+                    .iter()
+                    .find(|b| b.tab_id == tab)
+                    .and_then(|b| b.profile_id)
+            })
+            .or_else(|| drop_source.and_then(|s| self.daemon.as_ref()?.session_profile(s)));
+        let verification = drop_profile.and_then(|id| {
+            self.profiles
+                .as_ref()?
+                .view()
+                .catalog?
+                .ssh_connections
+                .into_iter()
+                .find(|p| p.profile_id == id)?
+                .options
+                .sftp_verification
+        });
+        let drop_route = drop_source.and_then(|id| {
+            let tab = drop_tab?;
+            (self.workspace.sessions.get(&tab) == Some(&id)).then_some(())?;
+            self.view_model.ssh_routes.get(&tab).cloned()
+        });
+        (drop_source, verification, drop_route)
+    }
+
+    fn focus_split_pane_for_pointer(
+        &mut self,
+        position: winit::dpi::PhysicalPosition<f64>,
+        scale: f32,
+    ) -> bool {
+        if scale <= 0.0 {
+            return true;
+        }
+        let logical = egui::pos2(position.x as f32 / scale, position.y as f32 / scale);
+        if let Some(pane) = self
+            .view_model
+            .pane_views
+            .iter()
+            .find(|p| p.rect.contains(logical))
+            .cloned()
+            && let Some(tab) = pane.tab_id
+            && Some(tab) != self.current_workspace_tab
+        {
+            self.activate_workspace_tab(tab);
+            if self.current_workspace_tab != Some(tab) {
+                return false;
+            }
+            let viewport = TerminalViewport::from_logical_rect(pane.rect, scale);
+            self.terminal_viewport = Some(viewport);
+            if let Some(renderer) = &self.renderer {
+                self.viewport_rows = renderer.viewport_rows(viewport);
+            }
+        }
+        true
+    }
+
+    fn take_session_local_target(
+        &mut self,
+        tab: cshell_domain::TabId,
+    ) -> Option<(SessionId, SessionLocalTarget)> {
+        let session = self.workspace.sessions.get(&tab).copied()?;
+        let target = self.session_local_programs.remove(&session)?;
+        Some((session, target))
+    }
+
     fn take_tab_for_transfer(
         &mut self,
         tab: cshell_domain::TabId,
     ) -> (CachedTabView, Option<DesktopDaemonConnection>) {
         if self.current_workspace_tab != Some(tab) {
+            let connection = self.pane_daemons.remove(&tab).and_then(|connection| {
+                if self.is_active_close_connection(connection.id()) {
+                    self.retire_or_keep_closing_daemon(connection);
+                    None
+                } else {
+                    Some(connection)
+                }
+            });
             return (
                 self.cached_tab_views.remove(&tab).unwrap_or_default(),
-                self.pane_daemons.remove(&tab),
+                connection,
             );
         }
         if let Some(window) = &self.window {
@@ -5484,7 +7279,15 @@ impl DesktopApp {
             last_log_page: self.submitted_log_page.take(),
         };
         self.terminal_search_open = false;
-        (view, self.daemon.take())
+        let connection = self.daemon.take().and_then(|connection| {
+            if self.is_active_close_connection(connection.id()) {
+                self.retire_or_keep_closing_daemon(connection);
+                None
+            } else {
+                Some(connection)
+            }
+        });
+        (view, connection)
     }
 }
 
@@ -6220,6 +8023,8 @@ mod tests {
             session_id: session,
             session_title: "Live".into(),
             text: "unsafe\n".into(),
+            local_only: false,
+            target_tab: Some(tab),
         });
         let target_id = source
             .workspace
@@ -6297,6 +8102,8 @@ mod tests {
             session_id: cshell_domain::SessionId::new(),
             session_title: "First".into(),
             text: "danger\n".into(),
+            local_only: false,
+            target_tab: Some(first),
         });
         let revision = app.terminal_search_revision;
         app.switch_tab_view(second);
@@ -6386,6 +8193,38 @@ mod tests {
         );
         assert_eq!(paste_preview("中\n\t\u{1b}"), "中\\n\n\\t\\u{1b}");
         assert!(paste_preview(&"🙂".repeat(401)).contains("仅预览前 400 个字符"));
+    }
+
+    #[test]
+    fn paste_decision_requires_confirmation_for_destructive_invisible_and_long_single_lines() {
+        for risky in [
+            "reboot",
+            "rm -rf /tmp/cshell-test",
+            "shutdown -h now",
+            "echo \u{202e}foo",
+            "hello\u{200b}world",
+            "\u{feff}ls -la",
+        ] {
+            assert_eq!(
+                decide_terminal_paste(Some(risky.to_owned())),
+                Ok(PasteDecision::Confirm(risky.to_owned())),
+                "risky single-line paste must require confirmation: {risky:?}"
+            );
+        }
+        let over_preview_limit = "a".repeat(4097);
+        assert_eq!(
+            decide_terminal_paste(Some(over_preview_limit.clone())),
+            Ok(PasteDecision::Confirm(over_preview_limit))
+        );
+        let at_preview_limit = "a".repeat(4096);
+        assert_eq!(
+            decide_terminal_paste(Some(at_preview_limit.clone())),
+            Ok(PasteDecision::Immediate(at_preview_limit))
+        );
+        assert_eq!(
+            decide_terminal_paste(Some("echo hello".to_owned())),
+            Ok(PasteDecision::Immediate("echo hello".to_owned()))
+        );
     }
 
     #[test]
@@ -6480,6 +8319,1566 @@ mod tests {
             ),
             1
         );
+    }
+
+    #[test]
+    fn failed_local_shell_launch_does_not_poison_preferred_shell_and_older_daemon_degrades_to_default()
+     {
+        let mut app = super::DesktopApp::default();
+        app.workspace_loaded = true;
+        app.view_model.local_shells = vec![
+            cshell_ui::LocalShellOptionViewModel {
+                name: "PowerShell 7".into(),
+                program: "C:\\Program Files\\PowerShell\\7\\pwsh.exe".into(),
+            },
+            cshell_ui::LocalShellOptionViewModel {
+                name: "Command Prompt".into(),
+                program: "C:\\Windows\\System32\\cmd.exe".into(),
+            },
+        ];
+
+        // Queueing a discovered shell launch against a not-yet-negotiated daemon must NOT
+        // mutate preferred_local_shell before the daemon confirms launch success.
+        let tab = app
+            .workspace
+            .add_local_shell(
+                Some(app.view_model.local_shells[1].program.clone()),
+                "Command Prompt".into(),
+            )
+            .unwrap_or_else(|| panic!("tab"));
+        app.switch_tab_view(tab);
+        app.workspace.pending_launch = Some(tab);
+        app.pending_preferred_local_shell =
+            Some((tab, app.view_model.local_shells[1].program.clone()));
+        assert_eq!(app.view_model.preferred_local_shell, None);
+
+        // Older minor-83 daemon rejects NewLocalShell during handshake/launch.
+        let older_view = super::daemon_connection::DesktopDaemonView {
+            protocol_negotiated: true,
+            discovered_local_shell_supported: false,
+            connected: false,
+            session_opening: false,
+            launch_error: Some(
+                "当前后台服务版本不支持直接选择终端类型，请重启后台服务后重试".into(),
+            ),
+            ..Default::default()
+        };
+        assert!(app.sync_daemon_local_shell_capability(&older_view));
+        assert!(app.clear_failed_pending_launch(&older_view));
+        assert_eq!(app.view_model.discovered_local_shell_supported, Some(false));
+        assert_eq!(app.view_model.preferred_local_shell, None);
+        assert_eq!(app.pending_preferred_local_shell, None);
+        assert!(app.workspace.pending_launch.is_none());
+        assert!(
+            app.view_model
+                .input_warning
+                .as_deref()
+                .is_some_and(|msg| msg.contains("不支持直接选择终端类型"))
+        );
+
+        // Attempting direct selection while on minor-83 daemon does not add a tab or touch preference.
+        let tabs_before = app.workspace.document.bindings.len();
+        assert!(app.open_local_shell_index(1));
+        assert_eq!(app.workspace.document.bindings.len(), tabs_before);
+        assert_eq!(app.view_model.preferred_local_shell, None);
+
+        // Even if a prior session persisted preferred_local_shell, '+' degrades to default shell.
+        app.view_model.preferred_local_shell = Some(app.view_model.local_shells[1].program.clone());
+        app.new_workspace_tab();
+        let newest = app
+            .workspace
+            .document
+            .bindings
+            .last()
+            .unwrap_or_else(|| panic!("newest tab"));
+        assert_eq!(newest.local_program, None);
+        assert_eq!(newest.title, "本地终端");
+
+        // Once connected to a minor-84 daemon, preference commits ONLY after session binds.
+        let newer_view = super::daemon_connection::DesktopDaemonView {
+            protocol_negotiated: true,
+            discovered_local_shell_supported: true,
+            ..Default::default()
+        };
+        assert!(app.sync_daemon_local_shell_capability(&newer_view));
+        app.view_model.preferred_local_shell = None;
+        let promoted_tab = app
+            .workspace
+            .add_local_shell(
+                Some(app.view_model.local_shells[1].program.clone()),
+                "Command Prompt".into(),
+            )
+            .unwrap_or_else(|| panic!("promoted tab"));
+        app.workspace.pending_launch = Some(promoted_tab);
+        app.pending_preferred_local_shell =
+            Some((promoted_tab, app.view_model.local_shells[1].program.clone()));
+        assert_eq!(app.view_model.preferred_local_shell, None);
+        let bound = app
+            .workspace
+            .observe(
+                cshell_domain::SessionId::new(),
+                None,
+                "Command Prompt".into(),
+            )
+            .unwrap_or_else(|| panic!("observed tab"));
+        assert_eq!(bound, promoted_tab);
+        assert!(app.commit_pending_preferred_local_shell(bound, None));
+        assert_eq!(
+            app.view_model.preferred_local_shell.as_deref(),
+            Some("C:\\Windows\\System32\\cmd.exe")
+        );
+        assert_eq!(app.pending_preferred_local_shell, None);
+    }
+
+    #[test]
+    fn batch_tab_close_prompts_for_active_sessions_closes_disconnected_directly_and_targets_split_group()
+     {
+        let mut app = super::DesktopApp::default();
+        app.workspace_loaded = true;
+        app.workspace.writable = true;
+
+        // Build 3 tabs in group 1: t0 (running), t1 (running), t2 (disconnected placeholder),
+        // plus t3 (disconnected SSH) in group 1.
+        let group1 = app.workspace.focused_group();
+        let t0 = app
+            .workspace
+            .add(None, "Running-0".into())
+            .unwrap_or_else(|| panic!("t0"));
+        let t1 = app
+            .workspace
+            .add(None, "Running-1".into())
+            .unwrap_or_else(|| panic!("t1"));
+        let t2 = app
+            .workspace
+            .add(None, "Placeholder-2".into())
+            .unwrap_or_else(|| panic!("t2"));
+        let t3 = app
+            .workspace
+            .add(None, "Disconnected-SSH".into())
+            .unwrap_or_else(|| panic!("t3"));
+        app.workspace
+            .sessions
+            .insert(t0, cshell_domain::SessionId::new());
+        app.workspace
+            .sessions
+            .insert(t1, cshell_domain::SessionId::new());
+        app.view_model
+            .ssh_tab_states
+            .insert(t3, cshell_ui::SshConnectionState::Disconnected);
+        app.view_model.disconnected_tabs.insert(t2);
+        app.view_model.disconnected_tabs.insert(t3);
+
+        // Split horizontally into group 2 so we verify group scoping and group-targeted creation.
+        let split_tab = app
+            .workspace
+            .split(cshell_domain::SplitAxis::Horizontal)
+            .unwrap_or_else(|| panic!("split"));
+        let group2 = app
+            .workspace
+            .group_of_tab(split_tab)
+            .unwrap_or_else(|| panic!("group2"));
+        assert_ne!(group1, group2);
+        app.workspace
+            .sessions
+            .insert(split_tab, cshell_domain::SessionId::new());
+
+        // 1) Resolve scopes strictly within group1 (never leaking into group2).
+        let (left_of_t2, keep) =
+            app.resolve_tab_close_targets(cshell_ui::TabCloseScope::LeftOf(t2));
+        assert_eq!(left_of_t2, vec![t0, t1]);
+        assert_eq!(keep, Some(t2));
+        let (right_of_t1, keep) =
+            app.resolve_tab_close_targets(cshell_ui::TabCloseScope::RightOf(t1));
+        assert_eq!(right_of_t1, vec![t2, t3]);
+        assert_eq!(keep, Some(t1));
+        let (other_t1, keep) = app.resolve_tab_close_targets(cshell_ui::TabCloseScope::Other(t1));
+        assert_eq!(other_t1, vec![t0, t2, t3]);
+        assert_eq!(keep, Some(t1));
+        let (disconnected, _) =
+            app.resolve_tab_close_targets(cshell_ui::TabCloseScope::Disconnected(Some(group1)));
+        assert_eq!(disconnected, vec![t2, t3]);
+
+        // 2) Closing "Other(t1)" includes running t0 -> must open confirm_batch_close modal.
+        app.request_close_workspace_tabs(cshell_ui::TabCloseScope::Other(t1), false);
+        let confirm = app
+            .view_model
+            .confirm_batch_close
+            .as_ref()
+            .unwrap_or_else(|| panic!("expected batch close confirmation"));
+        assert_eq!(confirm.total_tabs, 3);
+        assert_eq!(confirm.active_sessions, 1);
+        assert!(confirm.focus_requested);
+        assert!(app.view_model.confirm_open());
+
+        // Clear confirmation and verify closing ONLY disconnected tabs executes immediately without prompting.
+        app.view_model.confirm_batch_close = None;
+        app.request_close_workspace_tabs(
+            cshell_ui::TabCloseScope::Disconnected(Some(group1)),
+            false,
+        );
+        assert!(app.view_model.confirm_batch_close.is_none());
+        assert_eq!(app.workspace.tabs_in_group(Some(group1)), vec![t0, t1]);
+        assert_eq!(app.workspace.tabs_in_group(Some(group2)), vec![split_tab]);
+
+        // 3) Double-clicking blank area in group1 creates the new local shell tab inside group1
+        //    even though group2 was currently focused.
+        assert_eq!(app.workspace.focused_group(), group2);
+        app.new_workspace_tab_in_group(group1);
+        assert_eq!(app.workspace.focused_group(), group1);
+        assert_eq!(app.workspace.tabs_in_group(Some(group1)).len(), 3);
+        assert_eq!(app.workspace.tabs_in_group(Some(group2)), vec![split_tab]);
+
+        // 4) Closing RightOf(t1) where only placeholder new tab exists requires no confirmation.
+        app.request_close_workspace_tabs(cshell_ui::TabCloseScope::RightOf(t1), false);
+        assert!(app.view_model.confirm_batch_close.is_none());
+        assert_eq!(app.workspace.tabs_in_group(Some(group1)), vec![t0, t1]);
+    }
+
+    #[test]
+    fn batch_close_confirm_freezes_snapshot_and_refreshes_on_drift() {
+        use std::sync::{Arc, Mutex};
+
+        let mut app = crate::DesktopApp::default();
+        app.workspace_loaded = true;
+        app.workspace.writable = true;
+
+        let t1 = app.workspace.add(None, "Running 1".into()).unwrap();
+        let t2 = app.workspace.add(None, "Disconnected".into()).unwrap();
+        let group1 = app.workspace.group_of_tab(t1).unwrap();
+        let s1 = cshell_domain::SessionId::new();
+        app.workspace.sessions.insert(t1, s1);
+        app.view_model.disconnected_tabs.insert(t2);
+
+        let shared = Arc::new(Mutex::new(crate::daemon_connection::DesktopDaemonView {
+            connected: true,
+            session_id: Some(s1),
+            session_running: true,
+            ..Default::default()
+        }));
+        let (conn, _rx) = crate::daemon_connection::DesktopDaemonConnection::for_shared_view_test(
+            Arc::clone(&shared),
+        );
+        app.daemon = Some(conn);
+        app.current_workspace_tab = Some(t1);
+
+        let scope = cshell_ui::TabCloseScope::All(Some(group1));
+        app.request_close_workspace_tabs(scope, false);
+        let confirm = app.view_model.confirm_batch_close.as_ref().unwrap();
+        assert_eq!(confirm.total_tabs, 2);
+        assert_eq!(confirm.active_sessions, 1);
+        assert!(confirm.refreshed_notice.is_none());
+
+        // Drift 1: a new running tab arrives in the group before confirmation.
+        let t3 = app.workspace.add(None, "Transferred".into()).unwrap();
+        let s3 = cshell_domain::SessionId::new();
+        app.workspace.sessions.insert(t3, s3);
+
+        app.request_close_workspace_tabs(scope, true);
+        assert!(
+            app.closing_workspace_tab.is_none(),
+            "stale confirmation must not terminate newly added running session"
+        );
+        assert!(app.pending_close_tabs.is_empty());
+        assert_eq!(app.workspace.tabs_in_group(Some(group1)), vec![t1, t2, t3]);
+        let refreshed = app.view_model.confirm_batch_close.as_ref().unwrap();
+        assert_eq!(refreshed.total_tabs, 3);
+        assert_eq!(refreshed.active_sessions, 2);
+        assert!(refreshed.refreshed_notice.is_some());
+
+        // Drift 2: the previously disconnected tab reconnects in place before confirmation.
+        let s2 = cshell_domain::SessionId::new();
+        app.workspace.sessions.insert(t2, s2);
+        app.view_model.disconnected_tabs.remove(&t2);
+
+        app.request_close_workspace_tabs(scope, true);
+        assert!(app.closing_workspace_tab.is_none());
+        let refreshed_again = app.view_model.confirm_batch_close.as_ref().unwrap();
+        assert_eq!(refreshed_again.total_tabs, 3);
+        assert_eq!(refreshed_again.active_sessions, 3);
+        assert!(refreshed_again.refreshed_notice.is_some());
+
+        // Now confirm without further drift: batch close begins on the exact snapshot.
+        app.request_close_workspace_tabs(scope, true);
+        assert!(app.view_model.confirm_batch_close.is_none());
+        assert_eq!(
+            app.closing_workspace_tab.map(|pending| pending.tab),
+            Some(t1)
+        );
+        assert_eq!(
+            app.pending_close_tabs.iter().copied().collect::<Vec<_>>(),
+            vec![t2, t3]
+        );
+    }
+
+    #[test]
+    fn batch_close_completes_and_recovers_from_error_after_tab_switch() {
+        use std::sync::{Arc, Mutex};
+
+        let make_app = || {
+            let mut app = crate::DesktopApp::default();
+            app.workspace_loaded = true;
+            app.workspace.writable = true;
+
+            let t1 = app.workspace.add(None, "Close 1".into()).unwrap();
+            let t2 = app.workspace.add(None, "Close 2".into()).unwrap();
+            let t_keep = app.workspace.add(None, "Keep".into()).unwrap();
+            let s1 = cshell_domain::SessionId::new();
+            let s2 = cshell_domain::SessionId::new();
+            let s_keep = cshell_domain::SessionId::new();
+            app.workspace.sessions.insert(t1, s1);
+            app.workspace.sessions.insert(t2, s2);
+            app.workspace.sessions.insert(t_keep, s_keep);
+            app.workspace.select(t1);
+
+            let v1 = Arc::new(Mutex::new(crate::daemon_connection::DesktopDaemonView {
+                connected: true,
+                session_id: Some(s1),
+                ..Default::default()
+            }));
+            let v2 = Arc::new(Mutex::new(crate::daemon_connection::DesktopDaemonView {
+                connected: true,
+                session_id: Some(s2),
+                ..Default::default()
+            }));
+            let v_keep = Arc::new(Mutex::new(crate::daemon_connection::DesktopDaemonView {
+                connected: true,
+                session_id: Some(s_keep),
+                ..Default::default()
+            }));
+            let (c1, rx1) = crate::daemon_connection::DesktopDaemonConnection::for_shared_view_test(
+                Arc::clone(&v1),
+            );
+            let (c2, rx2) = crate::daemon_connection::DesktopDaemonConnection::for_shared_view_test(
+                Arc::clone(&v2),
+            );
+            let (c_keep, rx_keep) =
+                crate::daemon_connection::DesktopDaemonConnection::for_shared_view_test(
+                    Arc::clone(&v_keep),
+                );
+            app.daemon = Some(c1);
+            app.current_workspace_tab = Some(t1);
+            app.pane_daemons.insert(t2, c2);
+            app.pane_daemons.insert(t_keep, c_keep);
+            {
+                let mut opened = app.opened_sessions.lock().unwrap();
+                opened.extend([s1, s2, s_keep]);
+            }
+            app.view_model.sessions = vec![
+                cshell_ui::SessionTabViewModel {
+                    id: s1,
+                    title: "Close 1".into(),
+                    connected: true,
+                },
+                cshell_ui::SessionTabViewModel {
+                    id: s2,
+                    title: "Close 2".into(),
+                    connected: false,
+                },
+                cshell_ui::SessionTabViewModel {
+                    id: s_keep,
+                    title: "Keep".into(),
+                    connected: false,
+                },
+            ];
+            (
+                app,
+                (t1, t2, t_keep),
+                (s1, s2, s_keep),
+                (v1, v2, v_keep),
+                (rx1, rx2, rx_keep),
+            )
+        };
+
+        // Case A: switching away while t1 is closing still consumes t1's receipt and finishes t2.
+        let (mut app, (t1, t2, t_keep), (s1, s2, s_keep), (v1, v2, _v_keep), (_rx1, _rx2, _rxk)) =
+            make_app();
+        app.start_closing_workspace_tabs(vec![t1, t2]);
+        assert_eq!(app.closing_workspace_tab.map(|p| p.tab), Some(t1));
+
+        // User switches foreground view to t_keep while t1's CloseView is still in flight.
+        app.switch_tab_view(t_keep);
+        assert_eq!(app.current_workspace_tab, Some(t_keep));
+        assert!(app.pane_daemons.contains_key(&t1));
+
+        // Deliver t1 close completion on the background connection now inside pane_daemons.
+        {
+            let mut view = v1.lock().unwrap();
+            view.session_id = None;
+            view.close_pending = None;
+            view.closed_session = Some(s1);
+        }
+        assert!(app.sync_workspace());
+        assert!(!app.workspace.sessions.contains_key(&t1));
+        assert!(
+            !app.opened_sessions.lock().unwrap().contains(&s1),
+            "background close must remove closed session from opened_sessions"
+        );
+        assert!(
+            !app.view_model.sessions.iter().any(|entry| entry.id == s1),
+            "background close must remove closed session from session management list"
+        );
+        assert_eq!(
+            app.closing_workspace_tab.map(|p| p.tab),
+            Some(t2),
+            "batch close queue should advance to t2 after t1 closes in background"
+        );
+        assert!(app.pending_close_tabs.is_empty());
+
+        // Deliver t2 close completion on t2's background connection.
+        {
+            let mut view = v2.lock().unwrap();
+            view.session_id = None;
+            view.close_pending = None;
+            view.closed_session = Some(s2);
+        }
+        assert!(app.sync_workspace());
+        assert!(app.closing_workspace_tab.is_none());
+        assert!(app.pending_close_tabs.is_empty());
+        assert_eq!(app.workspace.tabs_in_group(None), vec![t_keep]);
+        assert_eq!(app.current_workspace_tab, Some(t_keep));
+        assert_eq!(
+            app.opened_sessions
+                .lock()
+                .unwrap()
+                .iter()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![s_keep]
+        );
+        assert_eq!(
+            app.view_model
+                .sessions
+                .iter()
+                .map(|entry| entry.id)
+                .collect::<Vec<_>>(),
+            vec![s_keep]
+        );
+
+        // Case B: switching away while t1 is closing and receiving close_error clears busy state.
+        let (mut app, (t1, t2, t_keep), _sessions, (v1, _v2, _v_keep), (_rx1, _rx2, _rxk)) =
+            make_app();
+        app.start_closing_workspace_tabs(vec![t1, t2]);
+        assert_eq!(app.closing_workspace_tab.map(|p| p.tab), Some(t1));
+        app.switch_tab_view(t_keep);
+        {
+            let mut view = v1.lock().unwrap();
+            view.close_pending = None;
+            view.close_error = Some("terminate failed".into());
+        }
+        assert!(app.sync_workspace());
+        assert!(app.closing_workspace_tab.is_none());
+        assert!(app.pending_close_tabs.is_empty());
+        assert_eq!(
+            app.view_model.input_warning.as_deref(),
+            Some("terminate failed")
+        );
+        assert_eq!(app.workspace.tabs_in_group(None), vec![t1, t2, t_keep]);
+    }
+
+    #[test]
+    fn open_local_shell_in_group_and_saved_profile_target_unfocused_split() {
+        use std::sync::{Arc, Mutex};
+
+        let mut app = crate::DesktopApp::default();
+        app.workspace_loaded = true;
+        app.workspace.writable = true;
+
+        let t1 = app.workspace.add(None, "Left".into()).unwrap();
+        let group1 = app.workspace.group_of_tab(t1).unwrap();
+        let t2 = app
+            .workspace
+            .split(cshell_domain::SplitAxis::Horizontal)
+            .unwrap();
+        let group2 = app.workspace.group_of_tab(t2).unwrap();
+        assert_ne!(group1, group2);
+        // Right pane (group2) is currently focused.
+        assert_eq!(app.workspace.focused_group(), group2);
+
+        app.view_model.discovered_local_shell_supported = Some(true);
+        app.view_model.local_shells = vec![
+            cshell_ui::LocalShellOptionViewModel {
+                name: "PowerShell 7".into(),
+                program: "pwsh.exe".into(),
+            },
+            cshell_ui::LocalShellOptionViewModel {
+                name: "Git Bash".into(),
+                program: "bash.exe".into(),
+            },
+        ];
+        let shared = Arc::new(Mutex::new(crate::daemon_connection::DesktopDaemonView {
+            connected: true,
+            ..Default::default()
+        }));
+        let (conn, open_rx) =
+            crate::daemon_connection::DesktopDaemonConnection::for_shared_view_test(Arc::clone(
+                &shared,
+            ));
+        app.daemon = Some(conn);
+
+        // Out-of-bounds local shell index must not steal group focus.
+        assert!(!app.open_local_shell_in_group(99, group1));
+        assert_eq!(app.workspace.focused_group(), group2);
+
+        // Selecting Git Bash from unfocused group1's picker creates the tab inside group1.
+        assert!(app.open_local_shell_in_group(1, group1));
+        assert_eq!(app.workspace.focused_group(), group1);
+        assert_eq!(app.workspace.tabs_in_group(Some(group1)).len(), 2);
+        assert_eq!(app.workspace.tabs_in_group(Some(group2)), vec![t2]);
+        assert!(matches!(
+            open_rx.borrow().as_ref(),
+            Some(crate::daemon_connection::DesktopSessionAction::NewLocalShell(program))
+                if program == "bash.exe"
+        ));
+
+        // While a launch is already pending, new_workspace_tab_in_group must not shift focus.
+        app.new_workspace_tab_in_group(group2);
+        assert_eq!(app.workspace.focused_group(), group1);
+
+        // Saved profile launch in group2 must not reuse a failed profile tab sitting in group1.
+        app.workspace.pending_launch = None;
+        let profile_id = cshell_domain::ProfileId::new();
+        let failed_tab = app
+            .workspace
+            .add(Some(profile_id), "Saved Local".into())
+            .unwrap();
+        assert_eq!(app.workspace.group_of_tab(failed_tab), Some(group1));
+        let (conn_failed, _rx_failed) =
+            crate::daemon_connection::DesktopDaemonConnection::for_shared_view_test(Arc::clone(
+                &shared,
+            ));
+        app.daemon = Some(conn_failed);
+        app.current_workspace_tab = Some(failed_tab);
+        {
+            let mut view = shared.lock().unwrap();
+            view.session_profile_id = Some(profile_id);
+            view.launch_error = Some("previous failure".into());
+        }
+        assert!(app.workspace.focus_group(group2));
+        assert!(app.prepare_profile_tab(profile_id));
+        let created = app.workspace.pending_launch.unwrap();
+        assert_ne!(created, failed_tab);
+        assert_eq!(app.workspace.group_of_tab(created), Some(group2));
+    }
+
+    #[test]
+    fn local_terminal_drop_inserts_escaped_paths_focuses_unfocused_split_and_guards_risky_and_ssh()
+    {
+        use std::{
+            path::PathBuf,
+            sync::{Arc, Mutex},
+        };
+
+        let mut app = crate::DesktopApp::default();
+        app.workspace_loaded = true;
+        app.workspace.writable = true;
+
+        let t_ps = app
+            .workspace
+            .add_local_shell(
+                Some(r"C:\Program Files\PowerShell\7\pwsh.exe".into()),
+                "PowerShell 7".into(),
+            )
+            .unwrap();
+        let group1 = app.workspace.group_of_tab(t_ps).unwrap();
+        let t_disc = app
+            .workspace
+            .add_local_shell(None, "Exited Local".into())
+            .unwrap();
+        let t_ssh = app.workspace.add(None, "Prod SSH".into()).unwrap();
+        let t_wsl = app
+            .workspace
+            .split(cshell_domain::SplitAxis::Horizontal)
+            .unwrap();
+        let group2 = app.workspace.group_of_tab(t_wsl).unwrap();
+        assert_ne!(group1, group2);
+        app.workspace
+            .document
+            .bindings
+            .iter_mut()
+            .find(|b| b.tab_id == t_wsl)
+            .unwrap()
+            .local_program = Some(r"C:\Windows\System32\wsl.exe".into());
+
+        let s_ps = cshell_domain::SessionId::new();
+        let s_wsl = cshell_domain::SessionId::new();
+        let s_ssh = cshell_domain::SessionId::new();
+        app.workspace.sessions.insert(t_ps, s_ps);
+        app.workspace.sessions.insert(t_wsl, s_wsl);
+        app.workspace.sessions.insert(t_ssh, s_ssh);
+        app.view_model.disconnected_tabs.insert(t_disc);
+        app.view_model
+            .ssh_tab_states
+            .insert(t_ssh, cshell_ui::SshConnectionState::Connected);
+
+        let v_ps = Arc::new(Mutex::new(crate::daemon_connection::DesktopDaemonView {
+            connected: true,
+            session_id: Some(s_ps),
+            session_running: true,
+            input_security: crate::daemon_input::DesktopInputSecurity::Terminal,
+            ..Default::default()
+        }));
+        let v_wsl = Arc::new(Mutex::new(crate::daemon_connection::DesktopDaemonView {
+            connected: true,
+            session_id: Some(s_wsl),
+            session_running: true,
+            input_security: crate::daemon_input::DesktopInputSecurity::Terminal,
+            ..Default::default()
+        }));
+        let (conn_ps, mut rx_ps) =
+            crate::daemon_connection::DesktopDaemonConnection::for_input_test(Arc::clone(&v_ps));
+        let (conn_wsl, mut rx_wsl) =
+            crate::daemon_connection::DesktopDaemonConnection::for_input_test(Arc::clone(&v_wsl));
+
+        app.workspace.select(t_ps);
+        app.current_workspace_tab = Some(t_ps);
+        app.view_model.selected = Some(s_ps);
+        app.daemon = Some(conn_ps);
+        app.pane_daemons.insert(t_wsl, conn_wsl);
+        app.view_model.pane_views = vec![
+            cshell_ui::WorkspacePaneView {
+                group_id: group1,
+                tab_id: Some(t_ps),
+                rect: egui::Rect::from_min_max(egui::pos2(0.0, 60.0), egui::pos2(500.0, 600.0)),
+            },
+            cshell_ui::WorkspacePaneView {
+                group_id: group2,
+                tab_id: Some(t_wsl),
+                rect: egui::Rect::from_min_max(egui::pos2(504.0, 60.0), egui::pos2(1000.0, 600.0)),
+            },
+        ];
+
+        assert!(!app.is_ssh_workspace_tab(t_ps));
+        assert!(!app.is_ssh_workspace_tab(t_wsl));
+        assert!(!app.is_ssh_workspace_tab(t_disc));
+        assert!(app.is_ssh_workspace_tab(t_ssh));
+        assert_eq!(
+            app.local_shell_dialect_for_tab(Some(t_ps)),
+            crate::local_drop::LocalShellDialect::PowerShell
+        );
+        assert_eq!(
+            app.local_shell_dialect_for_tab(Some(t_wsl)),
+            crate::local_drop::LocalShellDialect::Wsl
+        );
+
+        // 1) Dropping files & folder onto focused PowerShell inserts quoted paths + trailing space.
+        let ps_dialect = app.local_shell_dialect_for_tab(Some(t_ps));
+        assert!(app.handle_local_terminal_drop(
+            Some(t_ps),
+            ps_dialect,
+            None,
+            &[
+                PathBuf::from(r"C:\My Docs\a'b.txt"),
+                PathBuf::from(r"C:\Projects\app"),
+            ],
+            false,
+            1.0,
+        ));
+        let ps_input = rx_ps
+            .try_recv()
+            .expect("PowerShell terminal should receive path paste");
+        assert_eq!(
+            ps_input.action,
+            cshell_domain::InputAction::Paste {
+                text: r"'C:\My Docs\a''b.txt' C:\Projects\app ".to_owned(),
+                bracketed: true,
+            }
+        );
+        assert!(rx_wsl.try_recv().is_err());
+
+        // 2) Dropping onto unfocused WSL split auto-focuses group2 and inserts converted POSIX path.
+        let wsl_dialect = app.local_shell_dialect_for_tab(Some(t_wsl));
+        assert!(app.handle_local_terminal_drop(
+            Some(t_wsl),
+            wsl_dialect,
+            None,
+            &[PathBuf::from(r"C:\My Docs\note.md")],
+            false,
+            1.0,
+        ));
+        assert_eq!(app.current_workspace_tab, Some(t_wsl));
+        assert_eq!(app.workspace.focused_group(), group2);
+        let wsl_input = rx_wsl
+            .try_recv()
+            .expect("WSL split pane should receive converted path paste");
+        assert_eq!(
+            wsl_input.action,
+            cshell_domain::InputAction::Paste {
+                text: r"/mnt/c/My\ Docs/note.md ".to_owned(),
+                bracketed: true,
+            }
+        );
+        assert!(rx_ps.try_recv().is_err());
+
+        // 3) Risky filename with newline routes to PasteReview with local_only = true instead of sending immediately.
+        assert!(app.handle_local_terminal_drop(
+            Some(t_wsl),
+            wsl_dialect,
+            None,
+            &[PathBuf::from("/tmp/evil\nrm -rf /")],
+            false,
+            1.0,
+        ));
+        assert!(rx_wsl.try_recv().is_err());
+        let review = app
+            .pending_paste
+            .as_ref()
+            .expect("risky path should open PasteReview");
+        assert!(review.local_only);
+        assert_eq!(review.target_tab, Some(t_wsl));
+        assert_eq!(review.session_id, s_wsl);
+        assert_eq!(review.text, "'/tmp/evil\nrm -rf /' ");
+        app.pending_paste = None;
+
+        // 4) Modal-blocked drop, disconnected local tab, and SSH tab are all rejected cleanly.
+        assert!(!app.handle_local_terminal_drop(
+            Some(t_wsl),
+            wsl_dialect,
+            None,
+            &[PathBuf::from(r"C:\ok.txt")],
+            true,
+            1.0,
+        ));
+        assert!(rx_wsl.try_recv().is_err());
+        assert!(app.view_model.input_warning.is_some());
+
+        app.view_model.input_warning = None;
+        assert!(!app.handle_local_terminal_drop(
+            Some(t_disc),
+            crate::local_drop::LocalShellDialect::PowerShell,
+            None,
+            &[PathBuf::from(r"C:\ok.txt")],
+            false,
+            1.0,
+        ));
+        assert_eq!(app.current_workspace_tab, Some(t_wsl));
+        assert!(app.view_model.input_warning.is_some());
+
+        assert!(!app.handle_local_terminal_drop(
+            Some(t_ssh),
+            crate::local_drop::LocalShellDialect::Posix,
+            None,
+            &[PathBuf::from("/tmp/ok.txt")],
+            false,
+            1.0,
+        ));
+    }
+
+    #[test]
+    fn paused_or_busy_layout_refuses_unfocused_local_drop_without_leaking_to_foreground_ssh() {
+        use std::{
+            path::PathBuf,
+            sync::{Arc, Mutex},
+        };
+
+        let mut app = crate::DesktopApp::default();
+        app.workspace_loaded = true;
+        app.workspace.writable = true;
+
+        let t_ssh = app.workspace.add(None, "Prod SSH".into()).unwrap();
+        let t_local = app
+            .workspace
+            .split(cshell_domain::SplitAxis::Horizontal)
+            .unwrap();
+        let s_ssh = cshell_domain::SessionId::new();
+        let s_local = cshell_domain::SessionId::new();
+        app.workspace.sessions.insert(t_ssh, s_ssh);
+        app.workspace.sessions.insert(t_local, s_local);
+        app.view_model
+            .ssh_tab_states
+            .insert(t_ssh, cshell_ui::SshConnectionState::Connected);
+
+        let v_ssh = Arc::new(Mutex::new(crate::daemon_connection::DesktopDaemonView {
+            connected: true,
+            session_id: Some(s_ssh),
+            session_running: true,
+            input_security: crate::daemon_input::DesktopInputSecurity::Terminal,
+            ..Default::default()
+        }));
+        let v_local = Arc::new(Mutex::new(crate::daemon_connection::DesktopDaemonView {
+            connected: true,
+            session_id: Some(s_local),
+            session_running: true,
+            input_security: crate::daemon_input::DesktopInputSecurity::Terminal,
+            ..Default::default()
+        }));
+        let (conn_ssh, mut rx_ssh) =
+            crate::daemon_connection::DesktopDaemonConnection::for_input_test(Arc::clone(&v_ssh));
+        let (conn_local, mut rx_local) =
+            crate::daemon_connection::DesktopDaemonConnection::for_input_test(Arc::clone(&v_local));
+
+        app.workspace.select(t_ssh);
+        app.current_workspace_tab = Some(t_ssh);
+        app.view_model.selected = Some(s_ssh);
+        app.daemon = Some(conn_ssh);
+        app.pane_daemons.insert(t_local, conn_local);
+
+        // Pause workspace autosave: activate_workspace_tab(t_local) returns early.
+        app.workspace_connection = Some(Arc::new(
+            crate::workspace_connection::WorkspaceConnection::paused_for_test(),
+        ));
+
+        // 1) Normal path dropped on right local split must NOT leak to foreground SSH session.
+        assert!(!app.handle_local_terminal_drop(
+            Some(t_local),
+            crate::local_drop::LocalShellDialect::PowerShell,
+            None,
+            &[PathBuf::from(r"C:\secret\local.txt")],
+            false,
+            1.0,
+        ));
+        assert!(rx_ssh.try_recv().is_err());
+        assert!(rx_local.try_recv().is_err());
+        assert!(app.pending_paste.is_none());
+        assert_eq!(app.current_workspace_tab, Some(t_ssh));
+        assert!(app.view_model.input_warning.is_some());
+
+        // 2) Risky path dropped on right local split while paused must NOT bind PasteReview to SSH.
+        app.view_model.input_warning = None;
+        assert!(!app.handle_local_terminal_drop(
+            Some(t_local),
+            crate::local_drop::LocalShellDialect::PowerShell,
+            None,
+            &[PathBuf::from("C:\\secret\\bad\npath.txt")],
+            false,
+            1.0,
+        ));
+        assert!(rx_ssh.try_recv().is_err());
+        assert!(rx_local.try_recv().is_err());
+        assert!(app.pending_paste.is_none());
+        assert!(app.view_model.input_warning.is_some());
+
+        // 3) Pending launch also blocks activate_workspace_tab and must refuse drop cleanly.
+        app.workspace_connection = None;
+        app.workspace.pending_launch = Some(cshell_domain::TabId::new());
+        assert!(!app.handle_local_terminal_drop(
+            Some(t_local),
+            crate::local_drop::LocalShellDialect::PowerShell,
+            None,
+            &[PathBuf::from(r"C:\secret\local.txt")],
+            false,
+            1.0,
+        ));
+        assert!(rx_ssh.try_recv().is_err());
+        assert!(rx_local.try_recv().is_err());
+        assert!(app.pending_paste.is_none());
+    }
+
+    #[test]
+    fn reactivating_closing_tab_after_background_receipt_consumes_receipt_and_advances_queue() {
+        use std::sync::{Arc, Mutex};
+
+        let mut app = crate::DesktopApp::default();
+        app.workspace_loaded = true;
+        app.workspace.writable = true;
+
+        let t1 = app.workspace.add(None, "Close 1".into()).unwrap();
+        let t2 = app.workspace.add(None, "Close 2".into()).unwrap();
+        let t_keep = app.workspace.add(None, "Keep".into()).unwrap();
+        let s1 = cshell_domain::SessionId::new();
+        let s2 = cshell_domain::SessionId::new();
+        let s_keep = cshell_domain::SessionId::new();
+        app.workspace.sessions.insert(t1, s1);
+        app.workspace.sessions.insert(t2, s2);
+        app.workspace.sessions.insert(t_keep, s_keep);
+        app.workspace.select(t1);
+
+        let v1 = Arc::new(Mutex::new(crate::daemon_connection::DesktopDaemonView {
+            connected: true,
+            session_id: Some(s1),
+            session_running: true,
+            ..Default::default()
+        }));
+        let v2 = Arc::new(Mutex::new(crate::daemon_connection::DesktopDaemonView {
+            connected: true,
+            session_id: Some(s2),
+            session_running: true,
+            ..Default::default()
+        }));
+        let v_keep = Arc::new(Mutex::new(crate::daemon_connection::DesktopDaemonView {
+            connected: true,
+            session_id: Some(s_keep),
+            session_running: true,
+            ..Default::default()
+        }));
+        let (c1, rx1) = crate::daemon_connection::DesktopDaemonConnection::for_shared_view_test(
+            Arc::clone(&v1),
+        );
+        let (c2, rx2) = crate::daemon_connection::DesktopDaemonConnection::for_shared_view_test(
+            Arc::clone(&v2),
+        );
+        let (c_keep, _rxk) =
+            crate::daemon_connection::DesktopDaemonConnection::for_shared_view_test(Arc::clone(
+                &v_keep,
+            ));
+        app.daemon = Some(c1);
+        app.current_workspace_tab = Some(t1);
+        app.pane_daemons.insert(t2, c2);
+        app.pane_daemons.insert(t_keep, c_keep);
+
+        app.start_closing_workspace_tabs(vec![t1, t2]);
+        assert_eq!(app.closing_workspace_tab.map(|p| p.tab), Some(t1));
+        assert!(matches!(
+            rx1.borrow().as_ref(),
+            Some(crate::daemon_connection::DesktopSessionAction::CloseView(id, true)) if *id == s1
+        ));
+
+        // Switch away to t_keep so c1 moves into pane_daemons[t1].
+        app.activate_workspace_tab(t_keep);
+        assert_eq!(app.current_workspace_tab, Some(t_keep));
+        assert!(app.pane_daemons.contains_key(&t1));
+
+        // Background worker writes completion receipt on c1 BEFORE desktop polls sync_workspace.
+        {
+            let mut view = v1.lock().unwrap();
+            view.session_id = None;
+            view.close_pending = None;
+            view.closed_session = Some(s1);
+        }
+
+        // User immediately clicks back to closing tab t1 before sync_workspace runs.
+        app.activate_workspace_tab(t1);
+        // Receipt must be consumed (not wiped by attach_session) and queue must advance to t2.
+        assert!(!app.workspace.sessions.contains_key(&t1));
+        assert_eq!(app.closing_workspace_tab.map(|p| p.tab), Some(t2));
+        assert!(matches!(
+            rx2.borrow().as_ref(),
+            Some(crate::daemon_connection::DesktopSessionAction::CloseView(id, true)) if *id == s2
+        ));
+
+        // Clicking t2 while s2 is still closing must NOT overwrite CloseView with Attach.
+        app.activate_workspace_tab(t2);
+        assert!(matches!(
+            rx2.borrow().as_ref(),
+            Some(crate::daemon_connection::DesktopSessionAction::CloseView(id, true)) if *id == s2
+        ));
+        {
+            let mut view = v2.lock().unwrap();
+            view.session_id = None;
+            view.close_pending = None;
+            view.closed_session = Some(s2);
+        }
+        assert!(app.sync_workspace());
+        assert!(app.closing_workspace_tab.is_none());
+        assert_eq!(app.workspace.tabs_in_group(None), vec![t_keep]);
+    }
+
+    #[test]
+    fn changing_preferred_local_shell_preserves_original_dialect_of_older_default_tab() {
+        use std::{
+            path::PathBuf,
+            sync::{Arc, Mutex},
+        };
+
+        let mut app = crate::DesktopApp::default();
+        app.workspace_loaded = true;
+        app.workspace.writable = true;
+        app.view_model.discovered_local_shell_supported = Some(true);
+        app.view_model.local_shells = vec![
+            cshell_ui::LocalShellOptionViewModel {
+                name: "PowerShell 7".into(),
+                program: r"C:\Program Files\PowerShell\7\pwsh.exe".into(),
+            },
+            cshell_ui::LocalShellOptionViewModel {
+                name: "WSL".into(),
+                program: r"C:\Windows\System32\wsl.exe".into(),
+            },
+        ];
+
+        // 1) Open default tab (binding.local_program is None) while preferred_local_shell is None.
+        let v_default = Arc::new(Mutex::new(crate::daemon_connection::DesktopDaemonView {
+            connected: true,
+            session_running: true,
+            input_security: crate::daemon_input::DesktopInputSecurity::Terminal,
+            ..Default::default()
+        }));
+        let (c_default, _rx_default_open) =
+            crate::daemon_connection::DesktopDaemonConnection::for_shared_view_test(Arc::clone(
+                &v_default,
+            ));
+        app.daemon = Some(c_default);
+        app.new_workspace_tab();
+        let t_default = app.workspace.pending_launch.unwrap();
+        let s_default = cshell_domain::SessionId::new();
+        assert_eq!(
+            app.workspace
+                .document
+                .bindings
+                .iter()
+                .find(|b| b.tab_id == t_default)
+                .unwrap()
+                .local_program,
+            None
+        );
+        let observed = app
+            .workspace
+            .observe(s_default, None, "PowerShell 7".into())
+            .unwrap();
+        assert_eq!(observed, t_default);
+        app.record_observed_local_session_program(t_default, s_default, None, "PowerShell 7", None);
+
+        // 2) Explicitly open WSL from dropdown, which updates global preferred_local_shell to WSL.
+        let t_wsl = app
+            .workspace
+            .add_local_shell(Some(r"C:\Windows\System32\wsl.exe".into()), "WSL".into())
+            .unwrap();
+        let s_wsl = cshell_domain::SessionId::new();
+        app.workspace.pending_launch = Some(t_wsl);
+        app.pending_preferred_local_shell = Some((t_wsl, r"C:\Windows\System32\wsl.exe".into()));
+        app.pending_launch_local_program = Some((
+            t_wsl,
+            crate::SessionLocalTarget {
+                program: r"C:\Windows\System32\wsl.exe".into(),
+                wsl_distro: None,
+            },
+        ));
+        app.workspace.observe(s_wsl, None, "WSL".into()).unwrap();
+        app.record_observed_local_session_program(t_wsl, s_wsl, None, "WSL", None);
+        assert!(app.commit_pending_preferred_local_shell(t_wsl, None));
+        assert_eq!(
+            app.view_model.preferred_local_shell.as_deref(),
+            Some(r"C:\Windows\System32\wsl.exe")
+        );
+
+        // 3) Old default tab must STILL resolve to PowerShell; new WSL tab resolves to WSL.
+        assert_eq!(
+            app.local_shell_dialect_and_distro_for_tab(Some(t_default)),
+            (crate::local_drop::LocalShellDialect::PowerShell, None)
+        );
+        assert_eq!(
+            app.local_shell_dialect_and_distro_for_tab(Some(t_wsl)),
+            (crate::local_drop::LocalShellDialect::Wsl, None)
+        );
+
+        // 4) Drop the same Windows path into both tabs and assert each receives its own syntax.
+        let v_ps = Arc::new(Mutex::new(crate::daemon_connection::DesktopDaemonView {
+            connected: true,
+            session_id: Some(s_default),
+            session_running: true,
+            input_security: crate::daemon_input::DesktopInputSecurity::Terminal,
+            ..Default::default()
+        }));
+        let v_wsl = Arc::new(Mutex::new(crate::daemon_connection::DesktopDaemonView {
+            connected: true,
+            session_id: Some(s_wsl),
+            session_running: true,
+            input_security: crate::daemon_input::DesktopInputSecurity::Terminal,
+            ..Default::default()
+        }));
+        let (conn_ps, mut rx_ps) =
+            crate::daemon_connection::DesktopDaemonConnection::for_input_test(Arc::clone(&v_ps));
+        let (conn_wsl, mut rx_wsl) =
+            crate::daemon_connection::DesktopDaemonConnection::for_input_test(Arc::clone(&v_wsl));
+        app.workspace.select(t_default);
+        app.current_workspace_tab = Some(t_default);
+        app.view_model.selected = Some(s_default);
+        app.daemon = Some(conn_ps);
+        app.pane_daemons.clear();
+        app.pane_daemons.insert(t_wsl, conn_wsl);
+
+        let (d_default, distro_default) =
+            app.local_shell_dialect_and_distro_for_tab(Some(t_default));
+        assert!(app.handle_local_terminal_drop(
+            Some(t_default),
+            d_default,
+            distro_default.as_deref(),
+            &[PathBuf::from(r"C:\Docs\note.txt")],
+            false,
+            1.0,
+        ));
+        assert_eq!(
+            rx_ps.try_recv().unwrap().action,
+            cshell_domain::InputAction::Paste {
+                text: r"C:\Docs\note.txt ".to_owned(),
+                bracketed: true,
+            }
+        );
+
+        let (d_wsl, distro_wsl) = app.local_shell_dialect_and_distro_for_tab(Some(t_wsl));
+        assert!(app.handle_local_terminal_drop(
+            Some(t_wsl),
+            d_wsl,
+            distro_wsl.as_deref(),
+            &[PathBuf::from(r"C:\Docs\note.txt")],
+            false,
+            1.0,
+        ));
+        assert_eq!(
+            rx_wsl.try_recv().unwrap().action,
+            cshell_domain::InputAction::Paste {
+                text: r"/mnt/c/Docs/note.txt ".to_owned(),
+                bracketed: true,
+            }
+        );
+    }
+
+    #[test]
+    fn split_pane_pointer_blocks_routing_and_keeps_viewport_when_tab_switch_is_blocked() {
+        let mut app = crate::DesktopApp::default();
+        app.workspace_loaded = true;
+        app.workspace.writable = true;
+
+        let t_active = app.workspace.add(None, "Active SSH".into()).unwrap();
+        let t_other = app
+            .workspace
+            .split(cshell_domain::SplitAxis::Horizontal)
+            .unwrap();
+        app.workspace.select(t_active);
+        app.current_workspace_tab = Some(t_active);
+
+        let active_rect = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(400.0, 300.0));
+        let other_rect = egui::Rect::from_min_max(egui::pos2(400.0, 0.0), egui::pos2(800.0, 300.0));
+        let initial_viewport = cshell_render::TerminalViewport::from_logical_rect(active_rect, 1.0);
+        app.terminal_viewport = Some(initial_viewport);
+        app.view_model.pane_views = vec![
+            cshell_ui::WorkspacePaneView {
+                group_id: app.workspace.group_of_tab(t_active).unwrap(),
+                tab_id: Some(t_active),
+                rect: active_rect,
+            },
+            cshell_ui::WorkspacePaneView {
+                group_id: app.workspace.group_of_tab(t_other).unwrap(),
+                tab_id: Some(t_other),
+                rect: other_rect,
+            },
+        ];
+
+        // While a launch is pending, activate_workspace_tab declines switching.
+        app.workspace.pending_launch = Some(t_active);
+        let allowed =
+            app.focus_split_pane_for_pointer(winit::dpi::PhysicalPosition::new(500.0, 100.0), 1.0);
+        assert!(!allowed);
+        assert_eq!(app.current_workspace_tab, Some(t_active));
+        assert_eq!(app.terminal_viewport, Some(initial_viewport));
+
+        // Once unblocked, clicking the inactive pane switches focus and updates the viewport.
+        app.workspace.pending_launch = None;
+        let allowed =
+            app.focus_split_pane_for_pointer(winit::dpi::PhysicalPosition::new(500.0, 100.0), 1.0);
+        assert!(allowed);
+        assert_eq!(app.current_workspace_tab, Some(t_other));
+        assert_eq!(
+            app.terminal_viewport,
+            Some(cshell_render::TerminalViewport::from_logical_rect(
+                other_rect, 1.0
+            ))
+        );
+    }
+
+    #[test]
+    fn request_termination_refuses_while_tab_close_queue_is_active_without_clearing_state() {
+        let mut app = crate::DesktopApp::default();
+        let tab = app.workspace.add(None, "Closing".into()).unwrap();
+        let s1 = cshell_domain::SessionId::new();
+        let s2 = cshell_domain::SessionId::new();
+        app.workspace.sessions.insert(tab, s1);
+        app.closing_workspace_tab = Some(crate::PendingWorkspaceTabClose {
+            tab,
+            session: s1,
+            connection_id: 77,
+        });
+        app.view_model.terminate_pending = true;
+        app.terminate_connection_id = Some(77);
+
+        app.request_termination(s2);
+        assert!(app.view_model.terminate_pending);
+        assert_eq!(app.terminate_connection_id, Some(77));
+        assert!(app.view_model.terminate_error.is_some());
+        assert_eq!(
+            app.closing_workspace_tab.map(|pending| pending.session),
+            Some(s1)
+        );
+    }
+
+    #[test]
+    fn saved_local_session_snapshot_survives_catalog_edits_and_transfers_across_windows() {
+        let mut windows = crate::DesktopWindows::default();
+        windows.primary.workspace_loaded = true;
+        windows.primary.workspace.writable = true;
+
+        let profile_id = cshell_domain::ProfileId::new();
+        let tab = windows
+            .primary
+            .workspace
+            .add(Some(profile_id), "Ubuntu WSL".into())
+            .unwrap();
+        let session = cshell_domain::SessionId::new();
+        windows.primary.workspace.sessions.insert(tab, session);
+        windows.primary.pending_launch_local_program = Some((
+            tab,
+            crate::SessionLocalTarget {
+                program: r"C:\Windows\System32\wsl.exe".into(),
+                wsl_distro: Some("Ubuntu-24.04".into()),
+            },
+        ));
+        windows.primary.record_observed_local_session_program(
+            tab,
+            session,
+            Some(profile_id),
+            "Ubuntu WSL",
+            None,
+        );
+
+        assert_eq!(
+            windows
+                .primary
+                .local_shell_dialect_and_distro_for_tab(Some(tab)),
+            (
+                crate::local_drop::LocalShellDialect::Wsl,
+                Some("Ubuntu-24.04".to_owned()),
+            )
+        );
+
+        // Transferring the tab moves the captured session target and removes it from source.
+        let moved = windows.primary.take_session_local_target(tab);
+        assert_eq!(
+            moved,
+            Some((
+                session,
+                crate::SessionLocalTarget {
+                    program: r"C:\Windows\System32\wsl.exe".into(),
+                    wsl_distro: Some("Ubuntu-24.04".into()),
+                },
+            ))
+        );
+        assert!(
+            !windows
+                .primary
+                .session_local_programs
+                .contains_key(&session)
+        );
+
+        // Absorbing a document without the closed session prunes stale entries.
+        let (moved_session, moved_target) = moved.unwrap();
+        windows
+            .primary
+            .session_local_programs
+            .insert(moved_session, moved_target);
+        windows.absorb(
+            windows.primary.workspace.document.clone(),
+            std::collections::BTreeMap::new(),
+        );
+        assert!(windows.primary.session_local_programs.is_empty());
+    }
+
+    #[test]
+    fn drop_position_freezes_first_file_until_redraw_and_never_reuses_it() {
+        let mut position = super::DropPosition::default();
+        let local = Some(egui::pos2(750.0, 200.0));
+        let ssh = Some(egui::pos2(300.0, 200.0));
+        assert_eq!(position.take_for_frame(false, true, || ssh), ssh);
+        position.capture(|| local);
+        position.capture(|| ssh);
+        assert_eq!(position.take_for_frame(true, true, || ssh), local);
+        assert_eq!(position.take_for_frame(true, false, || ssh), None);
+        position.capture(|| None);
+        position.capture(|| ssh);
+        assert_eq!(position.take_for_frame(true, false, || ssh), None);
+        assert_eq!(position.take_for_frame(false, true, || local), local);
+        assert_eq!(position.take_for_frame(false, false, || ssh), None);
+    }
+
+    #[test]
+    fn trusted_drop_routing_separates_local_pane_sidebar_and_unknown_coordinates() {
+        let g_ssh = cshell_domain::TabGroupId::new();
+        let g_local = cshell_domain::TabGroupId::new();
+        let t_ssh = cshell_domain::TabId::new();
+        let t_local = cshell_domain::TabId::new();
+        let ssh_rect = egui::Rect::from_min_max(egui::pos2(240.0, 40.0), egui::pos2(640.0, 500.0));
+        let local_rect =
+            egui::Rect::from_min_max(egui::pos2(640.0, 40.0), egui::pos2(1040.0, 500.0));
+        let panes = vec![
+            cshell_ui::WorkspacePaneView {
+                group_id: g_ssh,
+                tab_id: Some(t_ssh),
+                rect: ssh_rect,
+            },
+            cshell_ui::WorkspacePaneView {
+                group_id: g_local,
+                tab_id: Some(t_local),
+                rect: local_rect,
+            },
+        ];
+
+        // 1) Trusted pointer inside the local split pane routes to local (never SSH).
+        assert_eq!(
+            crate::resolve_trusted_drop_pane(Some(egui::pos2(750.0, 200.0)), &panes),
+            crate::DropTargetResolution::Pane {
+                rect: local_rect,
+                tab_id: Some(t_local),
+            }
+        );
+
+        // 2) Trusted pointer over the sidebar (x < 240) lands outside all panes (no SSH upload).
+        assert_eq!(
+            crate::resolve_trusted_drop_pane(Some(egui::pos2(120.0, 200.0)), &panes),
+            crate::DropTargetResolution::OutsidePanes
+        );
+
+        // 3) Unknown pointer (macOS/Linux) NEVER synthesizes the focused SSH pane center.
+        assert_eq!(
+            crate::resolve_trusted_drop_pane(None, &panes),
+            crate::DropTargetResolution::UnknownLocation
+        );
+        assert_eq!(
+            crate::resolve_trusted_drop_pane(None, &panes[..1]),
+            crate::DropTargetResolution::UnknownLocation
+        );
+    }
+
+    #[test]
+    fn desktop_restart_reattach_uses_daemon_local_metadata_and_never_reads_edited_profile() {
+        use std::path::PathBuf;
+        use std::sync::{Arc, Mutex};
+
+        let profile_id = cshell_domain::ProfileId::new();
+        let session_with_meta = cshell_domain::SessionId::new();
+        let session_legacy = cshell_domain::SessionId::new();
+
+        // Simulate a saved Profile that was edited AFTER launch to point at `Debian`.
+        let edited_catalog = crate::profile_connection::DesktopProfileCatalog {
+            revision: 7,
+            defaults: cshell_domain::TerminalDefaults::default(),
+            folders: Vec::new(),
+            profiles: Vec::new(),
+            ssh_connections: Vec::new(),
+            local_connections: vec![cshell_domain::LocalConnectionRecord {
+                profile_id,
+                program: r"C:\Windows\System32\wsl.exe".into(),
+                args: vec!["-d".into(), "Debian".into()],
+                cwd: cshell_domain::LocalWorkingDirectory::Home,
+                env_overrides: std::collections::BTreeMap::new(),
+                close_policy: cshell_domain::LocalClosePolicy::KeepAlive,
+            }],
+            themes: Vec::new(),
+        };
+        let profile_view = crate::profile_connection::DesktopProfileView {
+            generation: 1,
+            catalog: Some(edited_catalog),
+            ..Default::default()
+        };
+
+        // 1) Brand-new DesktopApp reattaching to a running daemon session with launch metadata
+        //    (`Ubuntu-24.04`) ignores the edited saved Profile (`Debian`) when dropping files.
+        let mut restarted = crate::DesktopApp::default();
+        restarted.workspace_loaded = true;
+        restarted.workspace.writable = true;
+        restarted.profiles = Some(
+            crate::profile_connection::DesktopProfileConnection::for_view_test(
+                profile_view.clone(),
+            ),
+        );
+        let tab = restarted
+            .workspace
+            .add(Some(profile_id), "Dev Shell".into())
+            .unwrap();
+        restarted.workspace.select(tab);
+        restarted.current_workspace_tab = Some(tab);
+        restarted.workspace.sessions.insert(tab, session_with_meta);
+        restarted.view_model.selected = Some(session_with_meta);
+
+        let daemon_local_target = cshell_ipc::SessionLocalTarget {
+            program: r"C:\Windows\System32\wsl.exe".into(),
+            wsl_distro: Some("Ubuntu-24.04".into()),
+        };
+        let view_with_meta = Arc::new(Mutex::new(crate::daemon_connection::DesktopDaemonView {
+            connected: true,
+            session_id: Some(session_with_meta),
+            session_profile_id: Some(profile_id),
+            session_title: Some("Dev Shell".into()),
+            session_local_target: Some(daemon_local_target.clone()),
+            session_running: true,
+            input_security: crate::daemon_input::DesktopInputSecurity::Terminal,
+            sessions: Some(vec![cshell_ipc::SessionSummary {
+                session_id: session_with_meta.as_uuid().as_bytes().to_vec(),
+                profile_id: Some(profile_id.as_uuid().as_bytes().to_vec()),
+                title: "Dev Shell".into(),
+                running: true,
+                local_target: Some(daemon_local_target.clone()),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        }));
+        let (conn_meta, mut rx_meta) =
+            crate::daemon_connection::DesktopDaemonConnection::for_input_test(Arc::clone(
+                &view_with_meta,
+            ));
+        restarted.daemon = Some(conn_meta);
+        restarted.sync_opened_sessions(&view_with_meta.lock().unwrap().clone());
+        restarted.record_observed_local_session_program(
+            tab,
+            session_with_meta,
+            Some(profile_id),
+            "Dev Shell",
+            Some(&daemon_local_target),
+        );
+
+        let (dialect, distro) = restarted.local_shell_dialect_and_distro_for_tab(Some(tab));
+        assert_eq!(
+            (dialect, distro.as_deref()),
+            (
+                crate::local_drop::LocalShellDialect::Wsl,
+                Some("Ubuntu-24.04")
+            )
+        );
+
+        assert!(restarted.handle_local_terminal_drop(
+            Some(tab),
+            dialect,
+            distro.as_deref(),
+            &[PathBuf::from(
+                r"\\wsl.localhost\Ubuntu-24.04\home\dev\app.rs"
+            )],
+            false,
+            1.0,
+        ));
+        assert_eq!(
+            rx_meta.try_recv().unwrap().action,
+            cshell_domain::InputAction::Paste {
+                text: "/home/dev/app.rs ".to_owned(),
+                bracketed: true,
+            }
+        );
+
+        // A path from the edited Profile's distro (`Debian`) must be rejected instead of
+        // matching the edited Profile!
+        assert!(!restarted.handle_local_terminal_drop(
+            Some(tab),
+            dialect,
+            distro.as_deref(),
+            &[PathBuf::from(r"\\wsl.localhost\Debian\home\dev\app.rs")],
+            false,
+            1.0,
+        ));
+        assert!(rx_meta.try_recv().is_err());
+        assert!(
+            restarted
+                .view_model
+                .input_warning
+                .as_deref()
+                .is_some_and(
+                    |warning| warning.contains("Debian") && warning.contains("Ubuntu-24.04")
+                ),
+            "unexpected warning: {:?}",
+            restarted.view_model.input_warning
+        );
+
+        // 2) Brand-new DesktopApp reattaching to a legacy daemon (`local_target == None`)
+        //    must NEVER fall back to reading the mutable saved Profile (`Debian`).
+        let mut legacy = crate::DesktopApp::default();
+        legacy.workspace_loaded = true;
+        legacy.workspace.writable = true;
+        legacy.profiles =
+            Some(crate::profile_connection::DesktopProfileConnection::for_view_test(profile_view));
+        let legacy_tab = legacy
+            .workspace
+            .add(Some(profile_id), "Dev Shell".into())
+            .unwrap();
+        legacy.workspace.select(legacy_tab);
+        legacy.current_workspace_tab = Some(legacy_tab);
+        legacy.workspace.sessions.insert(legacy_tab, session_legacy);
+        legacy.record_observed_local_session_program(
+            legacy_tab,
+            session_legacy,
+            Some(profile_id),
+            "Dev Shell",
+            None,
+        );
+        assert!(legacy.session_local_programs.is_empty());
+        let (_legacy_dialect, legacy_distro) =
+            legacy.local_shell_dialect_and_distro_for_tab(Some(legacy_tab));
+        assert_eq!(
+            legacy_distro, None,
+            "reattaching without daemon launch metadata must never read WSL distro from edited Profile"
+        );
+    }
+
+    #[test]
+    fn renderer_recovery_prefers_hardware_after_transient_error_and_falls_back_on_rapid_failures() {
+        let mut recovery = crate::RendererRecoveryState::default();
+        let t0 = std::time::Instant::now();
+        recovery.note_ready(t0);
+        assert!(!recovery.prefer_software(false));
+
+        // An isolated error after stable operation must recover back onto hardware GPU.
+        let t1 = t0 + std::time::Duration::from_secs(60);
+        recovery.note_failure(t1);
+        assert!(recovery.is_recovering());
+        assert!(!recovery.prefer_software(false));
+        // E2E software-recovery gate still forces software recovery when requested.
+        assert!(recovery.prefer_software(true));
+
+        // Second rapid failure within 5s still tries hardware once more.
+        recovery.note_ready(t1 + std::time::Duration::from_secs(1));
+        recovery.note_failure(t1 + std::time::Duration::from_secs(2));
+        assert!(!recovery.prefer_software(false));
+
+        // Third rapid failure escalates to software fallback to prevent an endless crash loop.
+        recovery.note_ready(t1 + std::time::Duration::from_secs(3));
+        recovery.note_failure(t1 + std::time::Duration::from_secs(4));
+        assert!(recovery.prefer_software(false));
+
+        // Once recovered and running stably past the rapid window, a later isolated failure resets.
+        let t_stable = t1 + std::time::Duration::from_secs(10);
+        recovery.note_ready(t_stable);
+        recovery.note_failure(t_stable + std::time::Duration::from_secs(30));
+        assert!(!recovery.prefer_software(false));
+    }
+
+    #[test]
+    fn log_surface_scrollback_does_not_ping_pong_cursor_blink_redraws() {
+        use cshell_terminal::TerminalEngine;
+        let session = cshell_domain::SessionId::new();
+        let mut snapshot =
+            cshell_terminal::ProbeTerminalEngine::new(cshell_domain::TerminalSize::cells(24, 80))
+                .snapshot();
+        snapshot.generation = 7;
+        snapshot.cursor_appearance = cshell_terminal::CursorAppearance {
+            shape: cshell_terminal::CursorShape::Block,
+            blinking: true,
+            ..cshell_terminal::CursorAppearance::default()
+        };
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::daemon_connection::DesktopDaemonView {
+                connected: true,
+                session_id: Some(session),
+                snapshot: Some(std::sync::Arc::new(snapshot)),
+                ..Default::default()
+            },
+        ));
+        let (daemon, _rx) =
+            crate::daemon_connection::DesktopDaemonConnection::for_input_test(shared);
+        let mut app = crate::DesktopApp::default();
+        app.window_active = true;
+        app.daemon = Some(daemon);
+        app.view_model.selected = Some(session);
+        app.view_model.daemon_connected = true;
+
+        let now = std::time::Instant::now();
+        // Live terminal initializes blinking cursor cleanly.
+        let _ = app.poll_primary_terminal(now);
+        assert!(app.cursor_blink.next_toggle().is_some());
+        // Steady-state live terminal does not keep requesting redraws before next toggle.
+        assert!(!app.poll_primary_terminal(now));
+
+        // Entering scrollback (`log_surface = Some(...)`) disables cursor blink once,
+        // and subsequent ticks must NOT ping-pong cursor_blink back to Some/None.
+        app.log_surface = Some(cshell_render::LogSurfaceModel::new(0));
+        let first_poll = app.poll_primary_terminal(now);
+        let first_clear = app.cursor_blink.synchronize(None, false, now);
+        assert!(first_poll || first_clear);
+        assert!(app.cursor_blink.next_toggle().is_none());
+
+        let second_poll = app.poll_primary_terminal(now);
+        let second_clear = app.cursor_blink.synchronize(None, false, now);
+        assert!(
+            !second_poll && !second_clear,
+            "scrollback must not trigger an infinite cursor_blink redraw loop"
+        );
+
+        // Returning to live terminal cleanly restores cursor blinking.
+        app.log_surface = None;
+        assert!(app.poll_primary_terminal(now));
+        assert!(app.cursor_blink.next_toggle().is_some());
     }
 }
 mod connection_diagnostics;

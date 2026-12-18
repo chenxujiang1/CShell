@@ -97,7 +97,9 @@ async fn fixture_in(
     let plan =
         crate::ssh_route::SshConnectionPlan::new("recovery test".into(), target.clone(), &[])
             .unwrap();
-    let vault = crate::vault_control::VaultController::new(directory.path().join("vault"));
+    let vault = crate::vault_control::VaultController::new(
+        directory.path().join("credentials").join("vault"),
+    );
     let connection = crate::ssh_route::connect_profile(&plan, &known_hosts, &vault)
         .await
         .unwrap_or_else(|failure| panic!("{}", failure.detail));

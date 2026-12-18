@@ -20,7 +20,7 @@ pub(super) mod raster {
 fn render_auxiliary_tools_preview() {
     let directory = tempfile::tempdir().unwrap();
     let audit = DesktopSyncAudit::start(
-        &cshell_ipc::RuntimePaths::prepare(directory.path().to_path_buf()).unwrap(),
+        &cshell_ipc::RuntimePaths::prepare(directory.path().join("runtime")).unwrap(),
     )
     .unwrap();
     let mut sync = DesktopSyncInput::with_audit(audit);
@@ -133,7 +133,7 @@ fn dock_switches_tools_preserves_draft_and_escape_returns_focus_without_sending(
     for size in [egui::vec2(720.0, 480.0), egui::vec2(900.0, 600.0)] {
         let directory = tempfile::tempdir().unwrap();
         let audit = DesktopSyncAudit::start(
-            &cshell_ipc::RuntimePaths::prepare(directory.path().to_path_buf()).unwrap(),
+            &cshell_ipc::RuntimePaths::prepare(directory.path().join("runtime")).unwrap(),
         )
         .unwrap();
         let mut sync = DesktopSyncInput::with_audit(audit);

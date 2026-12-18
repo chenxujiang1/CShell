@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub(crate) struct Settings {
     pub terminal_upload_protocol: cshell_application::TerminalUploadProtocol,
@@ -64,11 +65,28 @@ pub(crate) fn verification_override_selector(
             }
         });
 }
+static SETTINGS_CACHE: Mutex<Option<(Option<PathBuf>, Settings)>> = Mutex::new(None);
+
 fn path() -> Option<PathBuf> {
     crate::display_settings::settings_path().map(|p| p.with_file_name("transfer-settings.json"))
 }
 pub(crate) fn load() -> Settings {
-    path().as_deref().map(read).unwrap_or_default()
+    load_with_path(path())
+}
+fn load_with_path(current_path: Option<PathBuf>) -> Settings {
+    if let Some((cached_path, cached)) = SETTINGS_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        && *cached_path == current_path
+    {
+        return cached.clone();
+    }
+    let loaded = current_path.as_deref().map(read).unwrap_or_default();
+    *SETTINGS_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((current_path, loaded.clone()));
+    loaded
 }
 fn read(path: &Path) -> Settings {
     (|| {
@@ -92,7 +110,15 @@ pub(crate) fn validate_directory(value: &str) -> Result<(), String> {
 }
 pub(crate) fn save(settings: &Settings) -> Result<(), String> {
     let path = path().ok_or("无法定位设置目录")?;
-    write(&path, settings)
+    save_with_path(&path, settings)
+}
+fn save_with_path(path: &Path, settings: &Settings) -> Result<(), String> {
+    write(path, settings)?;
+    *SETTINGS_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+        Some((Some(path.to_path_buf()), settings.clone()));
+    Ok(())
 }
 fn write(path: &Path, settings: &Settings) -> Result<(), String> {
     use std::io::Write;
@@ -183,6 +209,38 @@ mod tests {
         assert_eq!(settings.download_directory, "D:/saved");
         assert_eq!(
             settings.sftp_verification,
+            cshell_domain::SftpVerification::Standard
+        );
+    }
+    #[test]
+    fn load_with_path_caches_disk_reads_and_save_refreshes_cache() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("transfer-settings.json");
+        let initial = Settings {
+            download_directory: root.path().to_string_lossy().into(),
+            sftp_verification: cshell_domain::SftpVerification::Full,
+            ..Default::default()
+        };
+        save_with_path(&file, &initial).unwrap();
+        assert_eq!(
+            load_with_path(Some(file.clone())).sftp_verification,
+            cshell_domain::SftpVerification::Full
+        );
+        // Remove the file on disk: cached load still returns the saved value without hitting disk.
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(
+            load_with_path(Some(file.clone())).sftp_verification,
+            cshell_domain::SftpVerification::Full
+        );
+        // Saving updated settings immediately refreshes the cache.
+        let updated = Settings {
+            download_directory: root.path().to_string_lossy().into(),
+            sftp_verification: cshell_domain::SftpVerification::Standard,
+            ..Default::default()
+        };
+        save_with_path(&file, &updated).unwrap();
+        assert_eq!(
+            load_with_path(Some(file)).sftp_verification,
             cshell_domain::SftpVerification::Standard
         );
     }

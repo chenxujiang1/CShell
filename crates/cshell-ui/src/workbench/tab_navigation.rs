@@ -96,8 +96,11 @@ pub(super) fn header(
     model: &mut WorkbenchViewModel,
     header: egui::Rect,
     id: egui::Id,
+    group_id: Option<TabGroupId>,
 ) -> egui::Rect {
-    let width = header.width().clamp(0.0, 88.0);
+    let show_text = header.width() >= 340.0;
+    let max_width = if show_text { 166.0 } else { 120.0 };
+    let width = header.width().clamp(0.0, max_width);
     let tools =
         egui::Rect::from_min_max(egui::pos2(header.max.x - width, header.min.y), header.max);
     let mut row = ui.new_child(
@@ -107,21 +110,51 @@ pub(super) fn header(
             .layout(Layout::left_to_right(Align::Center)),
     );
     row.set_clip_rect(header);
-    row.spacing_mut().item_spacing.x = 2.0;
-    if row
-        .add_sized(
-            [24.0_f32.min(width * 0.3), 28.0],
-            egui::Button::new("+").frame(false),
-        )
-        .on_hover_text("新建本地终端标签")
-        .clicked()
-    {
-        model.menu_command = Some(WorkbenchMenuCommand::NewWorkspaceTab);
+    row.spacing_mut().item_spacing.x = 4.0;
+    let enabled = !model.layout_paused && !model.ssh_control_busy;
+    let new_command = group_id.map_or(
+        WorkbenchMenuCommand::NewWorkspaceTab,
+        WorkbenchMenuCommand::NewWorkspaceTabInGroup,
+    );
+    if show_text {
+        ssh_chrome::draw_local_shell_split_button(
+            &mut row,
+            model,
+            enabled,
+            Some("新终端"),
+            "新终端",
+            74.0,
+            28.0,
+            group_id,
+            new_command,
+        );
+    } else {
+        ssh_chrome::draw_local_shell_split_button(
+            &mut row,
+            model,
+            enabled,
+            None,
+            "新终端",
+            34.0,
+            26.0,
+            group_id,
+            new_command,
+        );
     }
+    let (sep_rect, _) = row.allocate_exact_size(egui::vec2(2.0, 18.0), egui::Sense::hover());
+    row.painter().line_segment(
+        [
+            egui::pos2(sep_rect.center().x, sep_rect.min.y),
+            egui::pos2(sep_rect.center().x, sep_rect.max.y),
+        ],
+        Stroke::new(1.0, LINE),
+    );
+    let tab_list_width =
+        (if show_text { 48.0_f32 } else { 44.0_f32 }).min(row.available_width().max(24.0));
     let tab_list = row
         .add_enabled(
             !model.ssh_control_busy && !model.layout_paused,
-            egui::Button::new("标签").min_size(egui::vec2(48.0_f32.min(width * 0.6), 28.0)),
+            egui::Button::new("标签").min_size(egui::vec2(tab_list_width, 28.0)),
         )
         .on_hover_text(format!(
             "搜索本窗口全部标签（含其他分屏） · Ctrl+Shift+P\n{} 个标签有新输出",

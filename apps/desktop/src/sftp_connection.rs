@@ -672,6 +672,7 @@ async fn run(
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
     let mut poll = tokio::time::interval(std::time::Duration::from_millis(500));
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             changed = shutdown.changed() => {
@@ -957,10 +958,11 @@ fn publish_queue(
         return;
     }
     reset_scope(&mut view, session);
+    let background_poll = !reload && revision.is_none();
+    let mut changed = !background_poll;
     if revision.is_some() || reload {
         view.queue_busy = false;
     }
-    view.generation = view.generation.wrapping_add(1);
     match result {
         Ok(queue)
             if view
@@ -968,7 +970,15 @@ fn publish_queue(
                 .as_ref()
                 .is_none_or(|old| queue.revision >= old.revision) =>
         {
-            view.queue = Some(Arc::new(queue));
+            if view.queue.as_deref() != Some(&queue)
+                || view.error.is_some()
+                || view.status != "持久队列状态已载入"
+            {
+                changed = true;
+            }
+            if changed || view.queue.is_none() {
+                view.queue = Some(Arc::new(queue));
+            }
             if reload {
                 view.queue_writable = true;
             }
@@ -979,9 +989,15 @@ fn publish_queue(
             if revision.is_some() {
                 view.queue_writable = false;
             }
-            view.error =
-                Some("队列版本变化或请求结果不明；明确重新加载后再修改，不自动重发".into());
+            let message = "队列版本变化或请求结果不明；明确重新加载后再修改，不自动重发";
+            if view.error.as_deref() != Some(message) {
+                changed = true;
+            }
+            view.error = Some(message.into());
         }
+    }
+    if changed {
+        view.generation = view.generation.wrapping_add(1);
     }
 }
 fn publish_local(

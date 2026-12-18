@@ -1,7 +1,7 @@
 use cshell_domain::TerminalSize;
 use cshell_ipc::{
     DiscoveryPublication, DiscoveryRecord, HandshakePolicy, RuntimePaths, SingleInstanceGuard,
-    features, transport::LocalListener,
+    decode_fixed_hex, features, transport::LocalListener,
 };
 use cshell_local::LocalProfile;
 use cshell_ssh::registered_ssh_providers;
@@ -88,7 +88,7 @@ async fn run_daemon() -> Result<(), Box<dyn Error>> {
     #[cfg(unix)]
     let _socket_cleanup = if runtime_paths.is_some() {
         let path = PathBuf::from(&endpoint);
-        if path.exists() {
+        if std::fs::symlink_metadata(&path).is_ok() {
             std::fs::remove_file(&path)?;
         }
         Some(UnixSocketCleanup(path))
@@ -124,68 +124,8 @@ async fn run_daemon() -> Result<(), Box<dyn Error>> {
         HandshakePolicy::with_instance_id(
             token,
             daemon_instance_id,
-            features::FULL_FRAME_RECOVERY
+            features::SESSION_SERVICE_FEATURES
                 | features::PRIORITY_STREAMS
-                | features::LOG_PAGING
-                | features::TERMINAL_CONTROL
-                | features::COMPOSE_INPUT
-                | features::QUICK_COMMAND_CONTROL
-                | features::HOST_GROUP_CONTROL
-                | features::TASK_CONTROL
-                | features::TASK_PLAN_CONTROL
-                | features::TASK_RESULTS
-                | features::TASK_UPLOADS
-                | features::TASK_DOWNLOADS
-                | features::MIXED_TASK_CONTROL
-                | features::MIXED_FILE_REPAIR
-                | features::HISTORY_SEARCH
-                | features::PROFILE_CONTROL
-                | features::SSH_PROFILE_TARGET
-                | features::SSH_PROFILE_SESSION
-                | features::SSH_PROFILE_AUTH
-                | features::SSH_HOST_KEY_IMPORT
-                | features::SSH_PROFILE_ROUTE
-                | features::LOCAL_PROFILE
-                | features::LOCAL_LAUNCH_OPTIONS
-                | features::WORKSPACE_CONTROL
-                | features::SFTP_CONTROL
-                | features::CLIPBOARD_CONTROL
-                | features::HOST_CLIPBOARD_POLICY
-                | features::VAULT_CONTROL
-                | features::VAULT_SESSION_STATE
-                | features::AUTOMATIC_CLIPBOARD
-                | features::PROFILE_CONNECTION_IMPORT
-                | features::PROFILE_TRANSFER
-                | features::OPENSSH_EXPORT
-                | features::CREDENTIAL_PACKAGE
-                | features::THEME_TRANSFER
-                | features::SSH_SESSION_STATUS
-                | features::MIXED_RESULTS
-                | features::TASK_OUTPUT_ANALYSIS
-                | features::TASK_OUTPUT_SEARCH
-                | features::TASK_OUTPUT_MERGE
-                | features::TASK_OUTPUT_ARCHIVE
-                | features::MIXED_TASK_RETRY
-                | features::MIXED_ROLLOUT
-                | features::QUICK_TASK_TEMPLATES
-                | features::OUTPUT_WORKSPACE
-                | features::FILE_PUBLICATION
-                | features::SFTP_BROWSER_QUEUE
-                | features::SFTP_DIRECTORY_CURSOR
-                | features::SFTP_VERIFIED_QUEUE
-                | features::SFTP_LIVE_CONTROL
-                | features::ZMODEM
-                | features::TERMINAL_SCROLLBACK
-                | features::SFTP_WORKSPACE
-                | features::TUNNEL_CONTROL
-                | features::DEDICATED_TUNNELS
-                | features::HOST_CA_CONTROL
-                | features::SSH_PROVIDER_CONTROL
-                | features::TERMINAL_TOOLS
-                | features::PROFILE_BATCH
-                | features::TERMINAL_POLICIES
-                | features::TERMINAL_CONTEXT_LAUNCH
-                | features::SCRIPT_CONTROL
                 | if desktop_managed {
                     features::DESKTOP_LIFETIME
                 } else {
@@ -250,13 +190,8 @@ fn required_hex<const N: usize>(name: &'static str) -> Result<[u8; N], Box<dyn E
     if value.len() != N * 2 {
         return Err(format!("{name} must contain exactly {N} hexadecimal bytes").into());
     }
-    let mut decoded = [0_u8; N];
-    for (index, slot) in decoded.iter_mut().enumerate() {
-        let start = index * 2;
-        *slot = u8::from_str_radix(&value[start..start + 2], 16)
-            .map_err(|_| format!("{name} contains invalid hexadecimal data"))?;
-    }
-    Ok(decoded)
+    decode_fixed_hex(&value)
+        .ok_or_else(|| format!("{name} contains invalid hexadecimal data").into())
 }
 
 fn profile_database_path() -> Result<PathBuf, Box<dyn Error>> {

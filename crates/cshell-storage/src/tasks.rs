@@ -10,6 +10,70 @@ fn corrupt(_: TaskError) -> TaskRepositoryError {
     TaskRepositoryError::Corrupt
 }
 
+async fn load_task_run_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    id: TaskRunId,
+) -> Result<Option<TaskRunRecord>, TaskRepositoryError> {
+    let row = sqlx::query("SELECT revision,state,name,operator,target_count,snapshot_sha256, CASE WHEN length(snapshot_json)<=? THEN snapshot_json ELSE NULL END AS snapshot_json, CASE WHEN length(meta_json)<=? THEN meta_json ELSE NULL END AS meta_json FROM task_runs WHERE id=?")
+        .bind(MAX_TASK_SNAPSHOT_BYTES as i64)
+        .bind(MAX_TASK_META_BYTES as i64)
+        .bind(id.to_string())
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(unavailable)?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let snapshot: Option<Vec<u8>> = row.try_get("snapshot_json").map_err(unavailable)?;
+    let meta: Option<Vec<u8>> = row.try_get("meta_json").map_err(unavailable)?;
+    let snapshot =
+        decode_task_snapshot(&snapshot.ok_or(TaskRepositoryError::Corrupt)?).map_err(corrupt)?;
+    let meta = decode_task_meta(&meta.ok_or(TaskRepositoryError::Corrupt)?).map_err(corrupt)?;
+    let fingerprint: Vec<u8> = row.try_get("snapshot_sha256").map_err(unavailable)?;
+    if snapshot.id() != id
+        || meta.revision as i64 != row.try_get::<i64, _>("revision").map_err(unavailable)?
+        || task_state_code(meta.state) != row.try_get::<i64, _>("state").map_err(unavailable)?
+        || fingerprint.as_slice() != snapshot.fingerprint()
+        || snapshot.definition().name != row.try_get::<String, _>("name").map_err(unavailable)?
+        || snapshot.operator() != row.try_get::<String, _>("operator").map_err(unavailable)?
+        || snapshot.targets().targets().len() as i64
+            != row.try_get::<i64, _>("target_count").map_err(unavailable)?
+    {
+        return Err(TaskRepositoryError::Corrupt);
+    }
+    let rows = sqlx::query("SELECT host_id,state,CASE WHEN length(row_json)<=? THEN row_json ELSE NULL END AS row_json FROM task_targets WHERE run_id=? ORDER BY host_id LIMIT 1001")
+        .bind(MAX_TASK_TARGET_BYTES as i64)
+        .bind(id.to_string())
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(unavailable)?;
+    let mut targets = Vec::new();
+    for row in rows {
+        let bytes: Option<Vec<u8>> = row.try_get("row_json").map_err(unavailable)?;
+        let target =
+            decode_task_target(&bytes.ok_or(TaskRepositoryError::Corrupt)?).map_err(corrupt)?;
+        if target.host_id.to_string() != row.try_get::<String, _>("host_id").map_err(unavailable)?
+            || task_target_code(target.state)
+                != row.try_get::<i64, _>("state").map_err(unavailable)?
+        {
+            return Err(TaskRepositoryError::Corrupt);
+        }
+        targets.push(target);
+    }
+    let (count, last): (i64, i64) = sqlx::query_as(
+        "SELECT count(*),coalesce(max(revision),0) FROM task_run_events WHERE run_id=?",
+    )
+    .bind(id.to_string())
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(unavailable)?;
+    if count != meta.revision as i64 || last != count {
+        return Err(TaskRepositoryError::Corrupt);
+    }
+    let record = TaskRunRecord::restore(snapshot, meta, targets).map_err(corrupt)?;
+    Ok(Some(record))
+}
+
 #[async_trait::async_trait]
 impl TaskRepository for SqliteProfileRepository {
     async fn create_task_run(&self, record: &TaskRunRecord) -> Result<(), TaskRepositoryError> {
@@ -18,16 +82,6 @@ impl TaskRepository for SqliteProfileRepository {
         }
         let snapshot = encode_task_snapshot(record.snapshot()).map_err(corrupt)?;
         let meta = encode_task_meta(record.meta()).map_err(corrupt)?;
-        if let Some(parent) = record.snapshot().retry_of() {
-            let parent = self
-                .load_task_run(parent)
-                .await?
-                .ok_or(TaskRepositoryError::Missing)?;
-            record
-                .snapshot()
-                .validate_retry_parent(&parent)
-                .map_err(corrupt)?;
-        }
         let mut tx = self.pool.begin().await.map_err(unavailable)?;
         if sqlx::query_scalar::<_, i64>("SELECT count(*) FROM task_runs WHERE id=?")
             .bind(record.id().to_string())
@@ -39,14 +93,13 @@ impl TaskRepository for SqliteProfileRepository {
             return Err(TaskRepositoryError::Conflict);
         }
         if let Some(parent) = record.snapshot().retry_of() {
-            let exists: i64 = sqlx::query_scalar("SELECT count(*) FROM task_runs WHERE id=?")
-                .bind(parent.to_string())
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(unavailable)?;
-            if exists != 1 {
-                return Err(TaskRepositoryError::Missing);
-            }
+            let parent = load_task_run_tx(&mut tx, parent)
+                .await?
+                .ok_or(TaskRepositoryError::Missing)?;
+            record
+                .snapshot()
+                .validate_retry_parent(&parent)
+                .map_err(corrupt)?;
         }
         sqlx::query("INSERT INTO task_runs(id,revision,state,snapshot_json,snapshot_sha256,meta_json,name,operator,target_count) VALUES(?,1,0,?,?,?,?,?,?)")
             .bind(record.id().to_string()).bind(snapshot).bind(record.snapshot().fingerprint().as_slice()).bind(meta)
@@ -74,59 +127,9 @@ impl TaskRepository for SqliteProfileRepository {
         id: TaskRunId,
     ) -> Result<Option<TaskRunRecord>, TaskRepositoryError> {
         let mut tx = self.pool.begin().await.map_err(unavailable)?;
-        let row=sqlx::query("SELECT revision,state,name,operator,target_count,snapshot_sha256, CASE WHEN length(snapshot_json)<=? THEN snapshot_json ELSE NULL END AS snapshot_json, CASE WHEN length(meta_json)<=? THEN meta_json ELSE NULL END AS meta_json FROM task_runs WHERE id=?")
-            .bind(MAX_TASK_SNAPSHOT_BYTES as i64).bind(MAX_TASK_META_BYTES as i64).bind(id.to_string())
-            .fetch_optional(&mut *tx).await.map_err(unavailable)?;
-        let Some(row) = row else {
-            return Ok(None);
-        };
-        let snapshot: Option<Vec<u8>> = row.try_get("snapshot_json").map_err(unavailable)?;
-        let meta: Option<Vec<u8>> = row.try_get("meta_json").map_err(unavailable)?;
-        let snapshot = decode_task_snapshot(&snapshot.ok_or(TaskRepositoryError::Corrupt)?)
-            .map_err(corrupt)?;
-        let meta = decode_task_meta(&meta.ok_or(TaskRepositoryError::Corrupt)?).map_err(corrupt)?;
-        let fingerprint: Vec<u8> = row.try_get("snapshot_sha256").map_err(unavailable)?;
-        if snapshot.id() != id
-            || meta.revision as i64 != row.try_get::<i64, _>("revision").map_err(unavailable)?
-            || task_state_code(meta.state) != row.try_get::<i64, _>("state").map_err(unavailable)?
-            || fingerprint.as_slice() != snapshot.fingerprint()
-            || snapshot.definition().name
-                != row.try_get::<String, _>("name").map_err(unavailable)?
-            || snapshot.operator() != row.try_get::<String, _>("operator").map_err(unavailable)?
-            || snapshot.targets().targets().len() as i64
-                != row.try_get::<i64, _>("target_count").map_err(unavailable)?
-        {
-            return Err(TaskRepositoryError::Corrupt);
-        }
-        let rows=sqlx::query("SELECT host_id,state,CASE WHEN length(row_json)<=? THEN row_json ELSE NULL END AS row_json FROM task_targets WHERE run_id=? ORDER BY host_id LIMIT 1001")
-            .bind(MAX_TASK_TARGET_BYTES as i64).bind(id.to_string()).fetch_all(&mut *tx).await.map_err(unavailable)?;
-        let mut targets = Vec::new();
-        for row in rows {
-            let bytes: Option<Vec<u8>> = row.try_get("row_json").map_err(unavailable)?;
-            let target =
-                decode_task_target(&bytes.ok_or(TaskRepositoryError::Corrupt)?).map_err(corrupt)?;
-            if target.host_id.to_string()
-                != row.try_get::<String, _>("host_id").map_err(unavailable)?
-                || task_target_code(target.state)
-                    != row.try_get::<i64, _>("state").map_err(unavailable)?
-            {
-                return Err(TaskRepositoryError::Corrupt);
-            }
-            targets.push(target);
-        }
-        let (count, last): (i64, i64) = sqlx::query_as(
-            "SELECT count(*),coalesce(max(revision),0) FROM task_run_events WHERE run_id=?",
-        )
-        .bind(id.to_string())
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(unavailable)?;
-        if count != meta.revision as i64 || last != count {
-            return Err(TaskRepositoryError::Corrupt);
-        }
-        let record = TaskRunRecord::restore(snapshot, meta, targets).map_err(corrupt)?;
+        let record = load_task_run_tx(&mut tx, id).await?;
         tx.commit().await.map_err(unavailable)?;
-        Ok(Some(record))
+        Ok(record)
     }
     async fn commit_task_patch(&self, patch: &TaskRunPatch) -> Result<u64, TaskRepositoryError> {
         let mut tx = self.pool.begin().await.map_err(unavailable)?;

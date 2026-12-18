@@ -96,6 +96,7 @@ pub fn update_confirmed_host_key(
         return Err("host-key update belongs to another endpoint".into());
     }
     if host.is_empty()
+        || host.starts_with('@')
         || host
             .chars()
             .any(|c| c.is_whitespace() || c.is_control() || "#,*!?|".contains(c))
@@ -106,9 +107,10 @@ pub fn update_confirmed_host_key(
     {
         return Err("invalid host or Profile identifier for known_hosts".into());
     }
-    let key = public_key_line
+    let mut key = public_key_line
         .parse::<PublicKey>()
         .map_err(|e| e.to_string())?;
+    key.set_comment("");
     if key.fingerprint(HashAlg::Sha256).to_string() != confirmed_fingerprint {
         return Err("confirmed fingerprint does not match the scanned host key".into());
     }

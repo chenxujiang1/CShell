@@ -12,8 +12,13 @@ fn system_key() -> Secret {
 fn generation(c: &VaultController) -> u64 {
     c.response(None).lock_generation
 }
-fn fixture() -> (tempfile::TempDir, Arc<VaultController>, SshConnectionRecord) {
-    let root = tempfile::tempdir().unwrap();
+fn fixture() -> (
+    cshell_ipc::PrivateTempDir,
+    Arc<VaultController>,
+    SshConnectionRecord,
+) {
+    let root =
+        cshell_ipc::PrivateTempDir::new_in(&std::env::temp_dir(), "cshell-vault-test-").unwrap();
     let controller = VaultController::new(root.path().join("master.vault"));
     let target = crate::vault_control::tests::target();
     controller

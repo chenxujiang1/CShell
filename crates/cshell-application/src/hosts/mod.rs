@@ -567,6 +567,13 @@ impl FrozenHostTargets {
     }
     /// Preserve the original metadata/configuration for an explicitly requested new run.
     pub fn subset(&self, hosts: &BTreeSet<HostId>) -> Result<Self, HostCatalogError> {
+        self.subset_with_id(hosts, HostTargetSnapshotId::new())
+    }
+    pub(crate) fn subset_with_id(
+        &self,
+        hosts: &BTreeSet<HostId>,
+        id: HostTargetSnapshotId,
+    ) -> Result<Self, HostCatalogError> {
         if hosts.is_empty() {
             return Err(HostCatalogError::EmptyTargets);
         }
@@ -590,7 +597,7 @@ impl FrozenHostTargets {
         let data = FrozenData {
             format: self.data.format.clone(),
             version: self.data.version,
-            id: HostTargetSnapshotId::new(),
+            id,
             host_revision: self.data.host_revision,
             profile_revision: self.data.profile_revision,
             selection: HostSelection::Explicit {

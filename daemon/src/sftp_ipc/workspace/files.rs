@@ -489,7 +489,14 @@ fn local_apply(draft: &SftpFileDraft) -> Result<(), &'static str> {
         }
         SftpFileAction::Delete => {
             let m = std::fs::symlink_metadata(path).map_err(|_| "local source unavailable")?;
-            if m.is_dir() {
+            #[cfg(windows)]
+            let remove_as_dir = {
+                use std::os::windows::fs::MetadataExt;
+                m.is_dir() || (m.file_attributes() & 0x10 != 0)
+            };
+            #[cfg(not(windows))]
+            let remove_as_dir = m.is_dir();
+            if remove_as_dir {
                 std::fs::remove_dir(path)
                     .map_err(|_| "directory is not empty or removal unconfirmed")?;
             } else {
@@ -521,7 +528,14 @@ fn local_apply(draft: &SftpFileDraft) -> Result<(), &'static str> {
             std::os::unix::fs::symlink(target, path).map_err(|_| "local symlink unconfirmed")?;
             #[cfg(windows)]
             {
-                if std::fs::metadata(target)
+                let resolved_target = if target.is_relative() {
+                    path.parent()
+                        .map(|parent| parent.join(target))
+                        .unwrap_or_else(|| target.to_path_buf())
+                } else {
+                    target.to_path_buf()
+                };
+                if std::fs::metadata(&resolved_target)
                     .map_err(|_| "symlink target unavailable")?
                     .is_dir()
                 {

@@ -4,8 +4,13 @@ use super::*;
 fn password() -> Secret {
     Secret::new(b"routing-test-master".to_vec())
 }
-fn fixture() -> (tempfile::TempDir, Arc<VaultController>, SshConnectionRecord) {
-    let root = tempfile::tempdir().unwrap();
+fn fixture() -> (
+    cshell_ipc::PrivateTempDir,
+    Arc<VaultController>,
+    SshConnectionRecord,
+) {
+    let root =
+        cshell_ipc::PrivateTempDir::new_in(&std::env::temp_dir(), "cshell-vault-test-").unwrap();
     let c = VaultController::new(root.path().join("master.vault"));
     c.create(&password(), 0).unwrap();
     let target = crate::vault_control::tests::target();
@@ -134,7 +139,8 @@ fn password_rotation_rebinds_index_without_changing_routes_or_record_count() {
 
 #[test]
 fn full_legacy_vault_does_not_need_an_extra_record_for_routing_keys() {
-    let root = tempfile::tempdir().unwrap();
+    let root =
+        cshell_ipc::PrivateTempDir::new_in(&std::env::temp_dir(), "cshell-vault-test-").unwrap();
     let c = VaultController::new(root.path().join("master.vault"));
     c.create(&password(), 0).unwrap();
     let records: Vec<_> = (1..=128)

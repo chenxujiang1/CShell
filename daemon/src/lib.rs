@@ -129,11 +129,13 @@ pub use session_registry::{
 };
 pub use ssh_session::{SshSession, SshSessionError, SshSessionRegistry};
 
-use cshell_domain::TerminalSize;
+use cshell_domain::{InputAction, TerminalSize};
 use cshell_output_store::{
     DEFAULT_SEGMENT_BYTES, Durability, JournalError, JournalLineIndex, SegmentedJournalWriter,
 };
-use cshell_terminal::{AlacrittyTerminalEngine, FrameSnapshot, TerminalEngine};
+use cshell_terminal::{
+    AlacrittyTerminalEngine, FrameSnapshot, InputEncodeError, InputEncoder, TerminalEngine,
+};
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -300,6 +302,43 @@ impl PipelineIngress {
         }
     }
 
+    pub(crate) fn try_submit(&self, bytes: Vec<u8>) -> Result<(), SubmitError> {
+        let Some(ingress) = self.sender.upgrade() else {
+            return Err(SubmitError::Closed(bytes));
+        };
+        if bytes.len() > terminal_resources::OUTPUT_QUEUE_BYTES {
+            return Err(SubmitError::TooLarge(bytes));
+        }
+        let Some(permit) = self.bytes.reserve(bytes.len(), false) else {
+            return Err(if self.bytes.is_closed() {
+                SubmitError::Closed(bytes)
+            } else {
+                SubmitError::Backpressure(bytes)
+            });
+        };
+        let byte_count = bytes.len();
+        self.telemetry.begin_output(byte_count);
+        ingress
+            .try_send(PipelineMessage::Output(bytes, permit))
+            .map_err(|error| {
+                self.telemetry.cancel_output(byte_count);
+                match error {
+                    TrySendError::Full(PipelineMessage::Output(bytes, _permit)) => {
+                        SubmitError::Backpressure(bytes)
+                    }
+                    TrySendError::Disconnected(PipelineMessage::Output(bytes, _permit)) => {
+                        SubmitError::Closed(bytes)
+                    }
+                    TrySendError::Full(PipelineMessage::Resize(_))
+                    | TrySendError::Disconnected(PipelineMessage::Resize(_))
+                    | TrySendError::Full(PipelineMessage::ResetConnection(..))
+                    | TrySendError::Disconnected(PipelineMessage::ResetConnection(..)) => {
+                        unreachable!("submitted an output message")
+                    }
+                }
+            })
+    }
+
     /// Submits lossless transport output, waiting for bounded parser capacity.
     ///
     /// Transport reader threads should use this method so that overload applies
@@ -372,40 +411,144 @@ pub enum PipelineError {
 }
 
 const DEFAULT_RESPONSE_CAPACITY: usize = 64;
+const DEFAULT_RESPONSE_BACKPRESSURE_WAIT: Duration = Duration::from_millis(50);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ResponseOverflowPolicy {
+    Fail,
+    BoundedBackpressure { max_wait: Duration },
+}
+
+#[derive(Debug)]
+struct ResponseQueueState {
+    queue: VecDeque<Vec<u8>>,
+    stalled: bool,
+}
 
 #[derive(Clone, Debug)]
 pub struct TerminalResponses {
-    shared: Arc<(Mutex<VecDeque<Vec<u8>>>, Condvar)>,
+    shared: Arc<(Mutex<ResponseQueueState>, Condvar)>,
+    async_notify: Arc<tokio::sync::Notify>,
     capacity: usize,
+    policy: ResponseOverflowPolicy,
+    dropped: Arc<AtomicU64>,
 }
 
 impl TerminalResponses {
+    #[cfg(test)]
     fn new(capacity: usize) -> Self {
+        Self::with_policy(capacity, ResponseOverflowPolicy::Fail)
+    }
+
+    fn with_policy(capacity: usize, policy: ResponseOverflowPolicy) -> Self {
         Self {
             shared: Arc::new((
-                Mutex::new(VecDeque::with_capacity(capacity)),
+                Mutex::new(ResponseQueueState {
+                    queue: VecDeque::with_capacity(capacity),
+                    stalled: false,
+                }),
                 Condvar::new(),
             )),
+            async_notify: Arc::new(tokio::sync::Notify::new()),
             capacity,
+            policy,
+            dropped: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    #[must_use]
+    pub fn dropped_count(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
     }
 
     fn publish(&self, responses: Vec<Vec<u8>>) -> Result<(), PipelineError> {
         if responses.is_empty() {
             return Ok(());
         }
-        let (queue, signal) = &*self.shared;
-        let mut queue = queue
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if responses.len() > self.capacity.saturating_sub(queue.len()) {
-            return Err(PipelineError::ResponseQueueFull {
-                capacity: self.capacity,
-            });
+        match self.policy {
+            ResponseOverflowPolicy::Fail => {
+                let (state, signal) = &*self.shared;
+                let mut state = state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if responses.len() > self.capacity.saturating_sub(state.queue.len()) {
+                    return Err(PipelineError::ResponseQueueFull {
+                        capacity: self.capacity,
+                    });
+                }
+                state.queue.extend(responses);
+                signal.notify_all();
+                self.async_notify.notify_one();
+                Ok(())
+            }
+            ResponseOverflowPolicy::BoundedBackpressure { max_wait } => {
+                let (state, signal) = &*self.shared;
+                let mut iter = responses.into_iter().peekable();
+                let mut dropped_now = 0_u64;
+                let mut entered_stall = false;
+                let mut state = state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let deadline = Instant::now() + max_wait;
+                while iter.peek().is_some() {
+                    let available = self.capacity.saturating_sub(state.queue.len());
+                    if available > 0 {
+                        let mut pushed = 0_usize;
+                        while pushed < available {
+                            let Some(item) = iter.next() else {
+                                break;
+                            };
+                            state.queue.push_back(item);
+                            pushed += 1;
+                        }
+                        signal.notify_all();
+                        self.async_notify.notify_one();
+                        continue;
+                    }
+                    if state.stalled || max_wait.is_zero() {
+                        dropped_now += iter.count() as u64;
+                        break;
+                    }
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        state.stalled = true;
+                        entered_stall = true;
+                        dropped_now += iter.count() as u64;
+                        break;
+                    }
+                    signal.notify_all();
+                    self.async_notify.notify_one();
+                    let (next_state, wait_result) = match signal.wait_timeout(state, remaining) {
+                        Ok(result) => result,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    state = next_state;
+                    if state.queue.len() < self.capacity {
+                        continue;
+                    }
+                    if wait_result.timed_out() || Instant::now() >= deadline {
+                        state.stalled = true;
+                        entered_stall = true;
+                        dropped_now += iter.count() as u64;
+                        break;
+                    }
+                }
+                drop(state);
+                if dropped_now > 0 {
+                    let previous = self.dropped.fetch_add(dropped_now, Ordering::Relaxed);
+                    let total_dropped = previous.saturating_add(dropped_now);
+                    if entered_stall || (previous / 1024) != (total_dropped / 1024) {
+                        tracing::warn!(
+                            dropped_now,
+                            total_dropped,
+                            capacity = self.capacity,
+                            "terminal control response queue saturated; shedding excess responses to keep session output alive"
+                        );
+                    }
+                }
+                Ok(())
+            }
         }
-        queue.extend(responses);
-        signal.notify_all();
-        Ok(())
     }
 
     /// Drains terminal-generated control responses in parser order.
@@ -413,31 +556,46 @@ impl TerminalResponses {
     /// The transport owner must write these bytes before ordinary user input.
     #[must_use]
     pub fn drain(&self) -> Vec<Vec<u8>> {
-        let (queue, _) = &*self.shared;
-        let mut queue = queue
+        let (state, signal) = &*self.shared;
+        let mut state = state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        queue.drain(..).collect()
+        let drained: Vec<Vec<u8>> = state.queue.drain(..).collect();
+        if !drained.is_empty() {
+            state.stalled = false;
+            signal.notify_all();
+        }
+        drained
     }
 
     /// Waits for parser-generated control responses and drains them in order.
     #[must_use]
     pub fn wait_and_drain(&self, timeout: Duration) -> Vec<Vec<u8>> {
-        let (queue, signal) = &*self.shared;
-        let mut guard = queue
+        let (state, signal) = &*self.shared;
+        let mut guard = state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.is_empty() {
+        if guard.queue.is_empty() {
             guard = match signal.wait_timeout(guard, timeout) {
                 Ok((guard, _)) => guard,
                 Err(poisoned) => poisoned.into_inner().0,
             };
         }
-        guard.drain(..).collect()
+        let drained: Vec<Vec<u8>> = guard.queue.drain(..).collect();
+        if !drained.is_empty() {
+            guard.stalled = false;
+            signal.notify_all();
+        }
+        drained
     }
 
     fn wake_waiters(&self) {
         self.shared.1.notify_all();
+        self.async_notify.notify_one();
+    }
+
+    pub(crate) async fn notified(&self) {
+        self.async_notify.notified().await;
     }
 
     #[must_use]
@@ -446,6 +604,7 @@ impl TerminalResponses {
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .queue
             .is_empty()
     }
 }
@@ -463,10 +622,27 @@ pub struct LatestSnapshot {
 pub(crate) struct SnapshotActivity(Arc<std::sync::atomic::AtomicUsize>);
 impl Drop for SnapshotActivity {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        if self.0.fetch_sub(1, Ordering::Relaxed) == 1 {
+            terminal_resources::refresh_history_now();
+        }
     }
 }
 impl LatestSnapshot {
+    fn encode_input(&self, action: &InputAction) -> Result<Vec<u8>, InputEncodeError> {
+        // Input modes take effect when parsed, before the next scheduled display frame.
+        let modes = self
+            .terminal
+            .as_ref()
+            .map(|engine| {
+                engine
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .modes()
+            })
+            .unwrap_or_default();
+        InputEncoder::encode(action, modes)
+    }
+
     pub(crate) fn shell_history(
         &self,
         session: cshell_domain::SessionId,
@@ -480,7 +656,9 @@ impl LatestSnapshot {
         })
     }
     pub(crate) fn activity(&self) -> Arc<SnapshotActivity> {
-        self.subscribers.fetch_add(1, Ordering::Relaxed);
+        if self.subscribers.fetch_add(1, Ordering::Relaxed) == 0 {
+            terminal_resources::refresh_history_now();
+        }
         Arc::new(SnapshotActivity(Arc::clone(&self.subscribers)))
     }
     fn publication_interval(&self) -> Duration {
@@ -588,7 +766,14 @@ impl TerminalPipeline {
         terminal_size: TerminalSize,
         ingress_capacity: usize,
     ) -> Result<Self, PipelineError> {
-        Self::spawn_inner(journal_path, terminal_size, ingress_capacity, None, true)
+        Self::spawn_inner(
+            journal_path,
+            terminal_size,
+            ingress_capacity,
+            None,
+            true,
+            ResponseOverflowPolicy::Fail,
+        )
     }
 
     #[cfg(test)]
@@ -604,6 +789,7 @@ impl TerminalPipeline {
             ingress_capacity,
             Some(clipboard),
             true,
+            ResponseOverflowPolicy::Fail,
         )
     }
 
@@ -620,6 +806,9 @@ impl TerminalPipeline {
             ingress_capacity,
             clipboard,
             logging,
+            ResponseOverflowPolicy::BoundedBackpressure {
+                max_wait: DEFAULT_RESPONSE_BACKPRESSURE_WAIT,
+            },
         )
     }
 
@@ -629,6 +818,7 @@ impl TerminalPipeline {
         ingress_capacity: usize,
         clipboard: Option<clipboard::ClipboardInbox>,
         logging: bool,
+        response_policy: ResponseOverflowPolicy,
     ) -> Result<Self, PipelineError> {
         let journal_path = journal_path.as_ref();
         let mut journal = logging
@@ -666,7 +856,7 @@ impl TerminalPipeline {
                 .snapshot(),
         );
         let worker_latest = latest.clone();
-        let responses = TerminalResponses::new(DEFAULT_RESPONSE_CAPACITY);
+        let responses = TerminalResponses::with_policy(DEFAULT_RESPONSE_CAPACITY, response_policy);
         let worker_responses = responses.clone();
         let telemetry = PipelineTelemetry::default();
         let worker_telemetry = telemetry.clone();
@@ -708,40 +898,56 @@ impl TerminalPipeline {
                     let message = match receiver.recv_timeout(wait) {
                         Ok(message) => message,
                         Err(mpsc::RecvTimeoutError::Timeout) => {
-                            let mut terminal = terminal
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            if let Some(delta) =
-                                terminal.flush_expired_synchronized_output(Instant::now())
-                            {
-                                worker_responses.publish(delta.terminal_responses)?;
-                                dirty = true;
-                            }
-                            if dirty {
-                                worker_latest.publish(terminal.snapshot());
-                                dirty = false;
-                                publish_at = Instant::now() + interval;
+                            terminal_resources::refresh_history();
+                            let (pending_responses, snapshot) = {
+                                let mut terminal = terminal
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                let pending_responses = terminal
+                                    .flush_expired_synchronized_output(Instant::now())
+                                    .map(|delta| {
+                                        dirty = true;
+                                        delta.terminal_responses
+                                    })
+                                    .unwrap_or_default();
+                                let snapshot = if dirty {
+                                    dirty = false;
+                                    publish_at = Instant::now() + interval;
+                                    Some(terminal.snapshot())
+                                } else {
+                                    None
+                                };
+                                (pending_responses, snapshot)
+                            };
+                            worker_responses.publish(pending_responses)?;
+                            if let Some(snapshot) = snapshot {
+                                worker_latest.publish(snapshot);
                             }
                             continue;
                         }
                         Err(mpsc::RecvTimeoutError::Disconnected) => {
-                            let mut terminal = terminal
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            if let Some(delta) = terminal.finish_synchronized_output() {
-                                worker_responses.publish(delta.terminal_responses)?;
-                                dirty = true;
-                            }
-                            if dirty {
-                                worker_latest.publish(terminal.snapshot());
+                            let (pending_responses, snapshot) = {
+                                let mut terminal = terminal
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                let pending_responses = terminal
+                                    .finish_synchronized_output()
+                                    .map(|delta| {
+                                        dirty = true;
+                                        delta.terminal_responses
+                                    })
+                                    .unwrap_or_default();
+                                let snapshot = dirty.then(|| terminal.snapshot());
+                                (pending_responses, snapshot)
+                            };
+                            worker_responses.publish(pending_responses)?;
+                            if let Some(snapshot) = snapshot {
+                                worker_latest.publish(snapshot);
                             }
                             break;
                         }
                     };
                     terminal_resources::refresh_history();
-                    let mut terminal = terminal
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     match message {
                         PipelineMessage::Output(bytes, _permit) => {
                             last_output = Some(Instant::now());
@@ -755,20 +961,37 @@ impl TerminalPipeline {
                             if let (Some(inbox), Some(observer)) = (&clipboard, &mut observer) {
                                 observer.feed(&bytes, inbox);
                             }
-                            let delta = terminal.feed(&bytes);
-                            worker_responses.publish(delta.terminal_responses)?;
-                            dirty = true;
-                            if Instant::now() >= publish_at {
-                                worker_latest.publish(terminal.snapshot());
-                                dirty = false;
-                                publish_at = Instant::now() + interval;
+                            let (pending_responses, snapshot) = {
+                                let mut terminal = terminal
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                let delta = terminal.feed(&bytes);
+                                dirty = true;
+                                let snapshot = if Instant::now() >= publish_at {
+                                    dirty = false;
+                                    publish_at = Instant::now() + interval;
+                                    Some(terminal.snapshot())
+                                } else {
+                                    None
+                                };
+                                (delta.terminal_responses, snapshot)
+                            };
+                            worker_responses.publish(pending_responses)?;
+                            if let Some(snapshot) = snapshot {
+                                worker_latest.publish(snapshot);
                             }
                             worker_telemetry.finish_output(byte_count);
                         }
                         PipelineMessage::Resize(size) => {
                             capture_size = size;
-                            terminal.resize(size);
-                            worker_latest.publish(terminal.snapshot());
+                            let snapshot = {
+                                let mut terminal = terminal
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                terminal.resize(size);
+                                terminal.snapshot()
+                            };
+                            worker_latest.publish(snapshot);
                             dirty = false;
                             publish_at = Instant::now() + interval;
                             worker_telemetry.finish_resize();
@@ -783,13 +1006,19 @@ impl TerminalPipeline {
                                 )?;
                                 journal.append(b"\x1bc")?;
                             }
-                            terminal.reset_connection(size);
+                            let (snapshot, generation) = {
+                                let mut terminal = terminal
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                terminal.reset_connection(size);
+                                let snapshot = terminal.snapshot();
+                                let generation = snapshot.generation;
+                                (snapshot, generation)
+                            };
                             if observer.is_some() {
                                 observer = Some(clipboard::ClipboardObserver::default());
                             }
                             let _ = worker_responses.drain();
-                            let snapshot = terminal.snapshot();
-                            let generation = snapshot.generation;
                             worker_latest.publish(snapshot);
                             dirty = false;
                             publish_at = Instant::now() + interval;
@@ -819,40 +1048,10 @@ impl TerminalPipeline {
     }
 
     pub fn try_submit(&self, bytes: Vec<u8>) -> Result<(), SubmitError> {
-        let Some(ingress) = self.ingress.as_ref() else {
-            return Err(SubmitError::Closed(bytes));
-        };
-        if bytes.len() > terminal_resources::OUTPUT_QUEUE_BYTES {
-            return Err(SubmitError::TooLarge(bytes));
+        match self.ingress() {
+            Some(ingress) => ingress.try_submit(bytes),
+            None => Err(SubmitError::Closed(bytes)),
         }
-        let Some(permit) = self.bytes.reserve(bytes.len(), false) else {
-            return Err(if self.bytes.is_closed() {
-                SubmitError::Closed(bytes)
-            } else {
-                SubmitError::Backpressure(bytes)
-            });
-        };
-        let byte_count = bytes.len();
-        self.telemetry.begin_output(byte_count);
-        ingress
-            .try_send(PipelineMessage::Output(bytes, permit))
-            .map_err(|error| {
-                self.telemetry.cancel_output(byte_count);
-                match error {
-                    TrySendError::Full(PipelineMessage::Output(bytes, _permit)) => {
-                        SubmitError::Backpressure(bytes)
-                    }
-                    TrySendError::Disconnected(PipelineMessage::Output(bytes, _permit)) => {
-                        SubmitError::Closed(bytes)
-                    }
-                    TrySendError::Full(PipelineMessage::Resize(_))
-                    | TrySendError::Disconnected(PipelineMessage::Resize(_))
-                    | TrySendError::Full(PipelineMessage::ResetConnection(..))
-                    | TrySendError::Disconnected(PipelineMessage::ResetConnection(..)) => {
-                        unreachable!("submitted an output message")
-                    }
-                }
-            })
     }
 
     #[must_use]
@@ -909,6 +1108,38 @@ mod tests {
     use cshell_domain::TerminalSize;
     use cshell_output_store::scan;
     use std::time::Duration;
+
+    #[test]
+    fn paste_uses_parsed_mode_before_the_next_frame_is_published() {
+        use super::{AlacrittyTerminalEngine, LatestSnapshot, TerminalEngine};
+        use cshell_domain::InputAction;
+        use std::sync::{Arc, Mutex};
+
+        let engine = Arc::new(Mutex::new(AlacrittyTerminalEngine::new(
+            TerminalSize::cells(4, 40),
+        )));
+        let frames = LatestSnapshot {
+            terminal: Some(Arc::clone(&engine)),
+            ..Default::default()
+        };
+        let paste = InputAction::Paste {
+            text: "one\ntwo".into(),
+            bracketed: true,
+        };
+
+        frames.publish(engine.lock().unwrap().snapshot());
+        engine.lock().unwrap().feed(b"\x1b[?2004h");
+        assert!(!frames.latest().unwrap().terminal_modes.bracketed_paste);
+        assert_eq!(
+            frames.encode_input(&paste).unwrap(),
+            b"\x1b[200~one\ntwo\x1b[201~"
+        );
+
+        frames.publish(engine.lock().unwrap().snapshot());
+        engine.lock().unwrap().feed(b"\x1b[?2004l");
+        assert!(frames.latest().unwrap().terminal_modes.bracketed_paste);
+        assert_eq!(frames.encode_input(&paste).unwrap(), b"one\ntwo");
+    }
 
     #[test]
     fn synchronized_output_tail_survives_immediate_pipeline_shutdown() {
@@ -1081,6 +1312,74 @@ mod tests {
             pipeline.shutdown(),
             Err(PipelineError::ResponseQueueFull { capacity: 64 })
         ));
+    }
+
+    #[test]
+    fn configured_pipeline_backpressures_bursts_and_sheds_when_stalled_without_freezing_output() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("response-backpressure.csjr");
+        let pipeline =
+            TerminalPipeline::spawn_configured(&path, TerminalSize::cells(24, 80), 8, None, false)
+                .unwrap();
+        let snapshots = pipeline.snapshots();
+        let responses = pipeline.responses();
+
+        // 1) With an active drainer, a single-chunk burst exceeding queue capacity (100 > 64)
+        //    is delivered completely via bounded backpressure without dropping or failing.
+        let stop_drainer = Arc::new(AtomicBool::new(false));
+        let drained_count = Arc::new(AtomicUsize::new(0));
+        let drainer_stop = Arc::clone(&stop_drainer);
+        let drainer_count = Arc::clone(&drained_count);
+        let drainer_responses = responses.clone();
+        let drainer = std::thread::spawn(move || {
+            while !drainer_stop.load(Ordering::Acquire) {
+                let batch = drainer_responses.wait_and_drain(Duration::from_millis(10));
+                if !batch.is_empty() {
+                    drainer_count.fetch_add(batch.len(), Ordering::AcqRel);
+                }
+            }
+        });
+
+        let burst = b"\x1b[6n".repeat(100);
+        pipeline.try_submit(burst).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while drained_count.load(Ordering::Acquire) < 100 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        stop_drainer.store(true, Ordering::Release);
+        responses.wake_waiters();
+        drainer.join().unwrap();
+        assert_eq!(drained_count.load(Ordering::Acquire), 100);
+        assert_eq!(responses.dropped_count(), 0);
+
+        // 2) When the response consumer stalls, a DSR flood sheds excess responses instead
+        //    of killing the parser worker, so subsequent ordinary output still renders live.
+        let flood = b"\x1b[6n".repeat(150);
+        pipeline.try_submit(flood).unwrap();
+        pipeline
+            .try_submit(b"CSHELL_OUTPUT_AFTER_RESPONSE_FLOOD".to_vec())
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut rendered = String::new();
+        while std::time::Instant::now() < deadline {
+            if let Some(snapshot) = snapshots.latest() {
+                rendered = snapshot.cells.iter().map(|cell| cell.character).collect();
+                if rendered.contains("CSHELL_OUTPUT_AFTER_RESPONSE_FLOOD") {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            rendered.contains("CSHELL_OUTPUT_AFTER_RESPONSE_FLOOD"),
+            "normal output froze after response queue saturation: {rendered:?}"
+        );
+        assert!(responses.dropped_count() > 0);
+        pipeline.shutdown().unwrap();
     }
 
     #[test]

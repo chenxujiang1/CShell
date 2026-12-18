@@ -37,11 +37,9 @@ unicode-segmentation.workspace = true
 
 [dev-dependencies]
 cshell-render = { path = "../crates/cshell-render" }
-rand.workspace = true
 russh.workspace = true
 russh-sftp.workspace = true
 sqlx.workspace = true
-tempfile.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]
 libc.workspace = true

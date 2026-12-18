@@ -41,7 +41,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "1.1.0"
+version = "1.2.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
@@ -49,12 +49,12 @@ publish = false
 
 [workspace.metadata.cshell]
 # Increase for each distributed build; also used as the numeric macOS build ID.
-build-number = 11002
+build-number = 12000
 
 [workspace.dependencies]
 aes-gcm = { version = "=0.11.1", default-features = false, features = ["aes", "alloc", "zeroize"] }
 argon2 = { version = "=0.6.0", default-features = false, features = ["alloc", "zeroize"] }
-ab_glyph = "=0.2.32"
+ab_glyph = "=0.2.33"
 alacritty_terminal = { version = "=0.26.0", default-features = false }
 async-trait = "0.1"
 bytemuck = { version = "=1.25.2", features = ["derive"] }

@@ -391,3 +391,28 @@ fn wrap_cell(c: char) -> Cell {
     cell.flags.insert(Flags::WRAPLINE);
     cell
 }
+
+#[test]
+fn limit_history_bytes_releases_spare_capacity_before_evicting_live_history() {
+    use std::mem::size_of;
+
+    let mut grid = Grid::<Cell>::new(2, 4, 2000);
+    for _ in 0..10 {
+        grid.scroll_up(&(Line(0)..Line(2)), 1);
+    }
+    assert_eq!(grid.history_size(), 10);
+    assert!(grid.raw.allocated_rows() > grid.raw.len());
+
+    // Exact budget for the 10 live history rows (cell payloads + their Row headers),
+    // with no room for the over-allocated spare Vec capacity.
+    let live_data_bytes: usize = (0..grid.history_size())
+        .map(|index| {
+            grid.raw[Line(index as i32 - grid.history_size() as i32)].retained_memory_bytes()
+        })
+        .sum();
+    let live_budget = live_data_bytes + grid.history_size() * size_of::<Row<Cell>>();
+
+    let retained = grid.limit_history_bytes(live_budget);
+    assert!(retained <= live_budget);
+    assert_eq!(grid.history_size(), 10);
+}

@@ -189,6 +189,7 @@ pub struct AlacrittyTerminalEngine {
     generation: u64,
     output_guard: crate::output_guard::OutputGuard,
     shell: shell_history::Tracker,
+    terminal_resets: u64,
     history_budget: usize,
     history_bytes: usize,
 }
@@ -323,7 +324,7 @@ impl AlacrittyTerminalEngine {
     /// expensive UTF-8/style conversion can run after releasing the parser lock.
     pub fn history_slice(&self, anchor: Option<u64>, before: usize, after: usize) -> HistorySlice {
         use alacritty_terminal::index::{Column, Line, Point};
-        let grid = self.terminal.grid();
+        let grid = self.terminal.primary_grid();
         let history = grid.history_size();
         let total = history + usize::from(self.size.rows);
         let offset = grid.history_offset();
@@ -410,6 +411,7 @@ impl AlacrittyTerminalEngine {
             generation: 0,
             output_guard: Default::default(),
             shell: Default::default(),
+            terminal_resets: 0,
             history_budget: DEFAULT_HISTORY_BYTES,
             history_bytes: 0,
         }
@@ -580,9 +582,13 @@ impl TerminalEngine for AlacrittyTerminalEngine {
         }
         FrameSnapshot {
             generation: self.generation,
-            screen_start_line: self.terminal.grid().history_offset()
-                + self.terminal.grid().history_size() as u64
-                + 1,
+            screen_start_line: if self.terminal.mode().contains(TermMode::ALT_SCREEN) {
+                0
+            } else {
+                self.terminal.grid().history_offset()
+                    + self.terminal.grid().history_size() as u64
+                    + 1
+            },
             rows,
             cols,
             cursor_row: cursor_row.min(rows.saturating_sub(1)),
@@ -1039,5 +1045,65 @@ mod resource_tests {
         assert!(term.retained_history_bytes() <= 128 * 1024);
         term.resize(TerminalSize::cells(24, 500));
         assert!(term.retained_history_bytes() <= 128 * 1024);
+    }
+
+    #[test]
+    fn incremental_history_budget_counts_spare_rows_wide_lines_scroll_resize_and_downscale() {
+        let mut term = AlacrittyTerminalEngine::new(TerminalSize::cells(4, 80));
+        // Wide lines + combining marks + hyperlinks + scrolling while growing history.
+        for i in 0..200 {
+            let line =
+                format!("\x1b]8;;https://example.test/{i}\x07你好{i}e\u{301}\x1b]8;;\x07\r\n");
+            term.feed(line.as_bytes());
+            assert!(
+                term.retained_history_bytes() <= term.history_budget_bytes(),
+                "exceeded budget at line {i}"
+            );
+            assert_eq!(
+                term.retained_history_bytes(),
+                term.terminal.grid().recomputed_history_bytes(),
+                "incremental history ledger drifted at line {i}"
+            );
+        }
+        assert!(term.retained_history_bytes() > 0);
+        // Tightening budget reclaims spare rows and oldest lines strictly within the new limit.
+        term.set_history_budget(64 * 1024);
+        assert!(term.retained_history_bytes() <= 64 * 1024);
+        assert_eq!(
+            term.retained_history_bytes(),
+            term.terminal.grid().recomputed_history_bytes()
+        );
+        // Resize wider and narrower, then continue scrolling under the tight budget.
+        term.resize(TerminalSize::cells(8, 200));
+        assert!(term.retained_history_bytes() <= 64 * 1024);
+        assert_eq!(
+            term.retained_history_bytes(),
+            term.terminal.grid().recomputed_history_bytes()
+        );
+        for i in 0..300 {
+            term.feed(format!("wide-scroll-{i}-{}", "中".repeat(40)).as_bytes());
+            term.feed(b"\r\n");
+        }
+        assert!(term.retained_history_bytes() <= 64 * 1024);
+        assert_eq!(
+            term.retained_history_bytes(),
+            term.terminal.grid().recomputed_history_bytes()
+        );
+        // Exercise reset_region (clear visible screen) and verify history ledger stays exact.
+        term.feed(b"\x1b[2J");
+        assert_eq!(
+            term.retained_history_bytes(),
+            term.terminal.grid().recomputed_history_bytes()
+        );
+        term.resize(TerminalSize::cells(4, 40));
+        assert!(term.retained_history_bytes() <= 64 * 1024);
+        assert_eq!(
+            term.retained_history_bytes(),
+            term.terminal.grid().recomputed_history_bytes()
+        );
+        // Zero budget releases all history & spare rows cleanly.
+        term.set_history_budget(0);
+        assert_eq!(term.retained_history_bytes(), 0);
+        assert_eq!(term.terminal.grid().recomputed_history_bytes(), 0);
     }
 }

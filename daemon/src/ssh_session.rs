@@ -12,11 +12,10 @@ use cshell_domain::{InputAction, ProfileId, SessionId, TerminalSize};
 use cshell_ipc::{FullFrame, SessionSummary};
 use cshell_output_store::JournalLineIndex;
 use cshell_ssh::{KnownHostsVerifier, SshConnection, SshError, SshTerminalWriter, TerminalEvent};
-use cshell_terminal::{InputEncoder, TerminalModes};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, mpsc};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -25,6 +24,8 @@ pub enum SshSessionError {
     Ssh(#[from] SshError),
     #[error(transparent)]
     Pipeline(#[from] crate::PipelineError),
+    #[error("SSH terminal pipeline background operation failed: {0}")]
+    PipelineTask(#[source] tokio::task::JoinError),
     #[error(transparent)]
     Input(#[from] cshell_terminal::InputEncodeError),
     #[error("SSH peer identity is unavailable")]
@@ -63,6 +64,7 @@ enum Command {
     Resize(TerminalSize),
 }
 
+#[cfg(test)]
 async fn next_writer_command(
     receiver: &mut tokio::sync::mpsc::Receiver<Command>,
     tick: &mut tokio::time::Interval,
@@ -76,10 +78,340 @@ async fn next_writer_command(
     }
 }
 
+#[derive(Debug, Default)]
+struct ZmodemShared {
+    inner: Mutex<crate::zmodem::Transfer>,
+    status_snapshot: Mutex<Option<cshell_ipc::ZmodemTransfer>>,
+    buffered_bytes: std::sync::atomic::AtomicUsize,
+    busy: AtomicBool,
+    needs_service: AtomicBool,
+    has_pending_terminal: AtomicBool,
+    input_epoch: std::sync::atomic::AtomicU64,
+}
+
+impl ZmodemShared {
+    fn publish(&self, transfer: &crate::zmodem::Transfer) {
+        self.buffered_bytes
+            .store(transfer.buffered_bytes(), Ordering::Release);
+        self.busy.store(transfer.busy(), Ordering::Release);
+        self.needs_service
+            .store(transfer.needs_service(), Ordering::Release);
+        self.has_pending_terminal
+            .store(transfer.has_pending_terminal(), Ordering::Release);
+        self.input_epoch
+            .store(transfer.input_epoch(), Ordering::Release);
+        let mut status = self
+            .status_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if transfer.status.is_some() || status.is_some() {
+            *status = transfer.status.clone();
+        }
+    }
+
+    fn buffered_bytes(&self) -> usize {
+        self.buffered_bytes.load(Ordering::Acquire)
+    }
+
+    fn busy(&self) -> bool {
+        self.busy.load(Ordering::Acquire)
+    }
+
+    fn needs_service(&self) -> bool {
+        self.needs_service.load(Ordering::Acquire)
+    }
+
+    fn has_pending_terminal(&self) -> bool {
+        self.has_pending_terminal.load(Ordering::Acquire)
+    }
+
+    fn input_epoch(&self) -> u64 {
+        self.input_epoch.load(Ordering::Acquire)
+    }
+
+    fn status(&self) -> Option<cshell_ipc::ZmodemTransfer> {
+        self.status_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn with_lock<R>(&self, f: impl FnOnce(&mut crate::zmodem::Transfer) -> R) -> R {
+        let mut transfer = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let result = f(&mut transfer);
+        self.publish(&transfer);
+        result
+    }
+}
+
+async fn process_reader_zmodem(zmodem: &Arc<ZmodemShared>, data: Vec<u8>) -> (Vec<u8>, bool) {
+    if let Ok(mut transfer) = zmodem.inner.try_lock()
+        && !transfer.busy()
+    {
+        let out = transfer.incoming(&data);
+        let needs_service = transfer.needs_service();
+        zmodem.publish(&transfer);
+        return (out, needs_service);
+    }
+    let zmodem = Arc::clone(zmodem);
+    tokio::task::spawn_blocking(move || {
+        zmodem.with_lock(|transfer| {
+            let out = transfer.incoming(&data);
+            (out, transfer.needs_service())
+        })
+    })
+    .await
+    .unwrap_or_else(|_| (Vec::new(), false))
+}
+
+async fn take_reader_zmodem_terminal(zmodem: &Arc<ZmodemShared>) -> Vec<u8> {
+    if !zmodem.has_pending_terminal() {
+        return Vec::new();
+    }
+    if let Ok(mut transfer) = zmodem.inner.try_lock() {
+        let out = transfer.take_terminal_output();
+        zmodem.publish(&transfer);
+        return out;
+    }
+    let zmodem = Arc::clone(zmodem);
+    tokio::task::spawn_blocking(move || {
+        zmodem.with_lock(crate::zmodem::Transfer::take_terminal_output)
+    })
+    .await
+    .unwrap_or_default()
+}
+
+async fn disconnect_zmodem(zmodem: &Arc<ZmodemShared>) -> Vec<u8> {
+    if let Ok(mut transfer) = zmodem.inner.try_lock() {
+        let out = transfer.disconnected();
+        zmodem.publish(&transfer);
+        return out;
+    }
+    let zmodem = Arc::clone(zmodem);
+    tokio::task::spawn_blocking(move || zmodem.with_lock(crate::zmodem::Transfer::disconnected))
+        .await
+        .unwrap_or_default()
+}
+
+async fn submit_reader_output(
+    directory: &Arc<Mutex<directory::DirectoryTracker>>,
+    ingress: &PipelineIngress,
+    data: Vec<u8>,
+) -> Result<(), crate::SubmitError> {
+    if data.is_empty() {
+        return Ok(());
+    }
+    directory
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .feed(&data);
+    match ingress.try_submit(data) {
+        Ok(()) => Ok(()),
+        Err(crate::SubmitError::Backpressure(data)) => {
+            let ingress = ingress.clone();
+            match tokio::task::spawn_blocking(move || ingress.submit_blocking(data)).await {
+                Ok(result) => result,
+                Err(_) => Err(crate::SubmitError::Closed(Vec::new())),
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+trait TerminalEventSource {
+    async fn next_event(&mut self) -> Option<TerminalEvent>;
+}
+
+impl TerminalEventSource for cshell_ssh::SshTerminalReader {
+    async fn next_event(&mut self) -> Option<TerminalEvent> {
+        cshell_ssh::SshTerminalReader::next_event(self).await
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Reader loop coordinates explicit transport, ZMODEM, directory and pipeline handles"
+)]
+async fn drive_ssh_reader_stream(
+    reader: &mut impl TerminalEventSource,
+    reader_zmodem: &Arc<ZmodemShared>,
+    reader_wake: &Arc<tokio::sync::Notify>,
+    reader_tail_wake: &Arc<tokio::sync::Notify>,
+    reader_directory: &Arc<Mutex<directory::DirectoryTracker>>,
+    reader_ingress: &PipelineIngress,
+    reader_detail: &Arc<Mutex<String>>,
+    reader_stopped: &Arc<AtomicBool>,
+    reader_closed: &Arc<AtomicBool>,
+) -> bool {
+    enum ReaderWake {
+        Event(Option<TerminalEvent>),
+        PendingTerminal,
+    }
+    let mut unexpected = true;
+    let mut storage_failed = false;
+    loop {
+        if reader_zmodem.has_pending_terminal() {
+            let pending = take_reader_zmodem_terminal(reader_zmodem).await;
+            if submit_reader_output(reader_directory, reader_ingress, pending)
+                .await
+                .is_err()
+            {
+                replace_terminal_detail(
+                    reader_detail,
+                    "SSH output storage failed; the terminal is disconnected".into(),
+                );
+                unexpected = false;
+                storage_failed = true;
+                break;
+            }
+        }
+        let wake = tokio::select! {
+            biased;
+            _ = reader_tail_wake.notified() => ReaderWake::PendingTerminal,
+            event = reader.next_event() => ReaderWake::Event(event),
+        };
+        match wake {
+            ReaderWake::PendingTerminal => continue,
+            ReaderWake::Event(None) => break,
+            ReaderWake::Event(Some(event)) => match event {
+                TerminalEvent::Data { data, .. } => {
+                    let (data, needs_service) = process_reader_zmodem(reader_zmodem, data).await;
+                    if needs_service {
+                        reader_wake.notify_one();
+                    }
+                    if submit_reader_output(reader_directory, reader_ingress, data)
+                        .await
+                        .is_err()
+                    {
+                        replace_terminal_detail(
+                            reader_detail,
+                            "SSH output storage failed; the terminal is disconnected".into(),
+                        );
+                        unexpected = false;
+                        storage_failed = true;
+                        break;
+                    }
+                    // Let SSH's channel window provide backpressure when
+                    // disk I/O is slower than the network. Do not abort
+                    // healthy LAN downloads merely because they are fast.
+                    while reader_zmodem.buffered_bytes() >= 256 * 1024 {
+                        if reader_stopped.load(Ordering::Acquire)
+                            || reader_closed.load(Ordering::Acquire)
+                        {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                    }
+                }
+                TerminalEvent::ExitStatus(code) => {
+                    unexpected = false;
+                    replace_terminal_detail(
+                        reader_detail,
+                        format!("Remote shell exited with status {code}"),
+                    );
+                }
+                TerminalEvent::ExitSignal { .. } => {
+                    unexpected = false;
+                    replace_terminal_detail(
+                        reader_detail,
+                        "Remote shell exited due to a signal".into(),
+                    );
+                }
+                TerminalEvent::Closed => break,
+                _ => {}
+            },
+        }
+    }
+    let trailing = disconnect_zmodem(reader_zmodem).await;
+    if !storage_failed && !trailing.is_empty() {
+        let _ = submit_reader_output(reader_directory, reader_ingress, trailing).await;
+    }
+    reader_directory
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .reset();
+    reader_closed.store(true, Ordering::Release);
+    unexpected
+}
+
+async fn next_writer_event(
+    receiver: &mut tokio::sync::mpsc::Receiver<Command>,
+    responses: &crate::TerminalResponses,
+    writer_wake: &tokio::sync::Notify,
+    zmodem_tick: &mut tokio::time::Interval,
+    clipboard_tick: &mut tokio::time::Interval,
+    zmodem_active: bool,
+) -> Option<Option<Command>> {
+    if !responses.is_empty() {
+        if let Ok(command) = receiver.try_recv() {
+            return Some(Some(command));
+        }
+        return Some(None);
+    }
+    tokio::select! {
+        biased;
+        // An already queued keystroke must still get its turn before maintenance.
+        command = receiver.recv() => command.map(Some),
+        _ = responses.notified() => Some(None),
+        _ = writer_wake.notified() => Some(None),
+        _ = zmodem_tick.tick(), if zmodem_active => Some(None),
+        _ = clipboard_tick.tick() => Some(None),
+    }
+}
+
+#[derive(Debug)]
+struct SshPipeline(Option<TerminalPipeline>);
+
+impl SshPipeline {
+    fn shutdown(mut self) -> Result<(), crate::PipelineError> {
+        self.0.take().map_or(Ok(()), TerminalPipeline::shutdown)
+    }
+}
+
+impl Drop for SshPipeline {
+    fn drop(&mut self) {
+        let Some(pipeline) = self.0.take() else {
+            return;
+        };
+        // A cancelled launch/close or a session dropped outside Tokio still
+        // needs to flush its journal and join its parser.
+        static CLEANUP: OnceLock<Option<mpsc::Sender<TerminalPipeline>>> = OnceLock::new();
+        let cleanup = CLEANUP.get_or_init(|| {
+            let (send, receive) = mpsc::channel::<TerminalPipeline>();
+            std::thread::Builder::new()
+                .name("cshell-ssh-pipeline-cleanup".into())
+                .spawn(move || {
+                    for pipeline in receive {
+                        if let Err(error) = pipeline.shutdown() {
+                            tracing::warn!(%error, "SSH terminal pipeline teardown failed");
+                        }
+                    }
+                })
+                .ok()
+                .map(|_| send)
+        });
+        let pipeline = match cleanup {
+            Some(send) => match send.send(pipeline) {
+                Ok(()) => return,
+                Err(error) => error.0,
+            },
+            None => pipeline,
+        };
+        // Preserve journal flushing if the OS could not create the worker
+        // or its queue closed unexpectedly.
+        if let Err(error) = pipeline.shutdown() {
+            tracing::warn!(%error, "SSH terminal pipeline teardown failed");
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct SshSession {
     directory: Arc<Mutex<directory::DirectoryTracker>>,
-    zmodem: Arc<Mutex<crate::zmodem::Transfer>>,
+    zmodem: Arc<ZmodemShared>,
     active: Arc<RwLock<recovery::ActiveTransport>>,
     reconnecting: Arc<AtomicBool>,
     stopped: Arc<AtomicBool>,
@@ -92,7 +424,7 @@ pub struct SshSession {
     logging: bool,
     profile_id: Option<ProfileId>,
     terminal_detail: Arc<Mutex<String>>,
-    pipeline: Mutex<Option<TerminalPipeline>>,
+    pipeline: Mutex<Option<SshPipeline>>,
     ingress: Mutex<Option<PipelineIngress>>,
     snapshots: LatestSnapshot,
     clipboard: crate::clipboard::ClipboardInbox,
@@ -101,6 +433,7 @@ pub struct SshSession {
     reuse_plan: Option<crate::ssh_route::SshConnectionPlan>,
     line_index: JournalLineIndex,
     commands: tokio::sync::mpsc::Sender<Command>,
+    writer_wake: Arc<tokio::sync::Notify>,
     closed: Arc<AtomicBool>,
     reader_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     writer_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -111,26 +444,20 @@ impl SshSession {
         self.snapshots.clone()
     }
     pub(crate) fn zmodem_status(&self) -> Option<cshell_ipc::ZmodemTransfer> {
-        self.zmodem
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .status
-            .clone()
-            .map(|mut s| {
-                s.session_id = self.id.as_uuid().as_bytes().to_vec();
-                s.profile_id = self.profile_id.map(|id| id.as_uuid().as_bytes().to_vec());
-                s.session_title = self.title.clone();
-                s
-            })
+        self.zmodem.status().map(|mut s| {
+            s.session_id = self.id.as_uuid().as_bytes().to_vec();
+            s.profile_id = self.profile_id.map(|id| id.as_uuid().as_bytes().to_vec());
+            s.session_title = self.title.clone();
+            s
+        })
     }
     pub(crate) fn zmodem_control(&self, request: &cshell_ipc::ZmodemRequest) -> Result<(), String> {
         if !self.running() {
             return Err("SSH 连接已断开".into());
         }
-        self.zmodem
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .control(request)
+        let result = self.zmodem.with_lock(|transfer| transfer.control(request));
+        self.writer_wake.notify_one();
+        result
     }
     pub(crate) async fn start_tunnel(
         &self,
@@ -260,17 +587,25 @@ impl SshSession {
         let writer = Arc::new(writer);
         lease.register_writer(writer.clone());
         let clipboard = crate::clipboard::ClipboardInbox::default();
-        let pipeline = TerminalPipeline::spawn_configured(
-            journal_path,
-            size,
-            ingress_capacity,
-            Some(clipboard.clone()),
-            logging,
-        )?;
-        let ingress = pipeline.ingress().ok_or(SshSessionError::Closed)?;
-        let snapshots = pipeline.snapshots();
-        let line_index = pipeline.line_index();
-        let responses = pipeline.responses();
+        let pipeline_path = journal_path.to_owned();
+        let pipeline_clipboard = clipboard.clone();
+        let pipeline = tokio::task::spawn_blocking(move || {
+            TerminalPipeline::spawn_configured(
+                &pipeline_path,
+                size,
+                ingress_capacity,
+                Some(pipeline_clipboard),
+                logging,
+            )
+            .map(|pipeline| SshPipeline(Some(pipeline)))
+        })
+        .await
+        .map_err(SshSessionError::PipelineTask)??;
+        let terminal_pipeline = pipeline.0.as_ref().ok_or(SshSessionError::Closed)?;
+        let ingress = terminal_pipeline.ingress().ok_or(SshSessionError::Closed)?;
+        let snapshots = terminal_pipeline.snapshots();
+        let line_index = terminal_pipeline.line_index();
+        let responses = terminal_pipeline.responses();
         let closed = Arc::new(AtomicBool::new(false));
         let terminal_detail = Arc::new(Mutex::new(if logging {
             String::new()
@@ -306,7 +641,13 @@ impl SshSession {
         let size = Arc::new(Mutex::new(size));
         let reader_detail = Arc::clone(&terminal_detail);
         let (commands, mut receiver) = tokio::sync::mpsc::channel(256);
-        let zmodem = Arc::new(Mutex::new(crate::zmodem::Transfer::default()));
+        let writer_wake = Arc::new(tokio::sync::Notify::new());
+        let reader_wake = Arc::clone(&writer_wake);
+        let command_wake = Arc::clone(&writer_wake);
+        let tail_wake = Arc::new(tokio::sync::Notify::new());
+        let reader_tail_wake = Arc::clone(&tail_wake);
+        let command_tail_wake = Arc::clone(&tail_wake);
+        let zmodem = Arc::new(ZmodemShared::default());
         let directory = Arc::new(Mutex::new(directory::DirectoryTracker::default()));
         let reader_directory = directory.clone();
         let reader_zmodem = Arc::clone(&zmodem);
@@ -326,84 +667,18 @@ impl SshSession {
             let mut attempts_used = 0;
             let mut connected_since = std::time::Instant::now();
             loop {
-                let mut unexpected = true;
-                while let Some(event) = reader.next_event().await {
-                    match event {
-                        TerminalEvent::Data { data, .. } => {
-                            let ingress = reader_ingress.clone();
-                            let transfer = Arc::clone(&reader_zmodem);
-                            let directory = reader_directory.clone();
-                            if !matches!(
-                                tokio::task::spawn_blocking(move || {
-                                    let data = transfer
-                                        .lock()
-                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                        .incoming(&data);
-                                    directory
-                                        .lock()
-                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                        .feed(&data);
-                                    if data.is_empty() {
-                                        Ok(())
-                                    } else {
-                                        ingress.submit_blocking(data)
-                                    }
-                                })
-                                .await,
-                                Ok(Ok(()))
-                            ) {
-                                replace_terminal_detail(
-                                    &reader_detail,
-                                    "SSH output storage failed; the terminal is disconnected"
-                                        .into(),
-                                );
-                                unexpected = false;
-                                break;
-                            }
-                            // Let SSH's channel window provide backpressure when
-                            // disk I/O is slower than the network. Do not abort
-                            // healthy LAN downloads merely because they are fast.
-                            while reader_zmodem
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .buffered_bytes()
-                                >= 256 * 1024
-                            {
-                                if reader_stopped.load(Ordering::Acquire)
-                                    || reader_closed.load(Ordering::Acquire)
-                                {
-                                    break;
-                                }
-                                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-                            }
-                        }
-                        TerminalEvent::ExitStatus(code) => {
-                            unexpected = false;
-                            replace_terminal_detail(
-                                &reader_detail,
-                                format!("Remote shell exited with status {code}"),
-                            );
-                        }
-                        TerminalEvent::ExitSignal { .. } => {
-                            unexpected = false;
-                            replace_terminal_detail(
-                                &reader_detail,
-                                "Remote shell exited due to a signal".into(),
-                            );
-                        }
-                        TerminalEvent::Closed => break,
-                        _ => {}
-                    }
-                }
-                reader_directory
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .reset();
-                reader_closed.store(true, Ordering::Release);
-                reader_zmodem
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .disconnected();
+                let unexpected = drive_ssh_reader_stream(
+                    &mut reader,
+                    &reader_zmodem,
+                    &reader_wake,
+                    &reader_tail_wake,
+                    &reader_directory,
+                    &reader_ingress,
+                    &reader_detail,
+                    &reader_stopped,
+                    &reader_closed,
+                )
+                .await;
                 reader_epoch.fetch_add(1, Ordering::AcqRel);
                 reader_clipboard.handle(cshell_ipc::ClipboardOperation::Poll, &[], false);
                 let old = reader_active
@@ -447,6 +722,7 @@ impl SshSession {
                 connected_since = std::time::Instant::now();
             }
             reader_finished.store(true, Ordering::Release);
+            reader_wake.notify_one();
         });
         let command_active = Arc::clone(&active);
         let command_closed = Arc::clone(&closed);
@@ -454,13 +730,24 @@ impl SshSession {
         let command_detail = Arc::clone(&terminal_detail);
         let command_clipboard = clipboard.clone();
         let command_zmodem = Arc::clone(&zmodem);
-        let command_ingress = ingress.clone();
         let writer_task = tokio::spawn(async move {
-            let mut tick = tokio::time::interval(std::time::Duration::from_millis(10));
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut zmodem_tick = tokio::time::interval(std::time::Duration::from_millis(10));
+            zmodem_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut clipboard_tick = tokio::time::interval(std::time::Duration::from_secs(1));
+            clipboard_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut clipboard_cleanup = std::time::Instant::now();
             loop {
-                let Some(command) = next_writer_command(&mut receiver, &mut tick).await else {
+                let zmodem_active = command_zmodem.needs_service();
+                let Some(command) = next_writer_event(
+                    &mut receiver,
+                    &responses,
+                    &command_wake,
+                    &mut zmodem_tick,
+                    &mut clipboard_tick,
+                    zmodem_active,
+                )
+                .await
+                else {
                     break;
                 };
                 if clipboard_cleanup.elapsed() >= std::time::Duration::from_secs(1) {
@@ -480,32 +767,30 @@ impl SshSession {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .clone();
                 let transfer = Arc::clone(&command_zmodem);
-                let ingress = command_ingress.clone();
-                let needs_service = command_zmodem
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .needs_service();
-                let transfer_epoch = command_zmodem
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .input_epoch();
+                let needs_service = command_zmodem.needs_service();
+                let transfer_epoch = command_zmodem.input_epoch();
                 let (wire, transferring, transfer_epoch) = if needs_service {
                     match tokio::task::spawn_blocking(move || {
-                        let mut transfer = transfer
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        let was_busy = transfer.busy();
-                        let wire = transfer.pump();
-                        let mut tail = transfer.terminal_tail();
-                        tail.extend(transfer.flush_candidate());
-                        if !tail.is_empty() {
-                            let _ = ingress.submit_blocking(tail);
-                        }
-                        (wire, was_busy || transfer.busy(), transfer.input_epoch())
+                        transfer.with_lock(|transfer| {
+                            let was_busy = transfer.busy();
+                            let wire = transfer.pump();
+                            let has_terminal_output = transfer.stage_terminal_output();
+                            (
+                                wire,
+                                has_terminal_output,
+                                was_busy || transfer.busy(),
+                                transfer.input_epoch(),
+                            )
+                        })
                     })
                     .await
                     {
-                        Ok(result) => result,
+                        Ok((wire, has_terminal_output, transferring, transfer_epoch)) => {
+                            if has_terminal_output {
+                                command_tail_wake.notify_one();
+                            }
+                            (wire, transferring, transfer_epoch)
+                        }
                         Err(_) => break,
                     }
                 } else {
@@ -593,6 +878,7 @@ impl SshSession {
             reuse_plan: None,
             line_index,
             commands,
+            writer_wake,
             closed,
             reader_task: Mutex::new(Some(reader_task)),
             writer_task: Mutex::new(Some(writer_task)),
@@ -700,6 +986,7 @@ impl SshSession {
                         .collect(),
                     transport_generation: self.transport_generation(),
                 }),
+            local_target: None,
             reconnecting: self.reconnecting.load(Ordering::Acquire),
             generation: self.generation(),
             profile_id: self.profile_id.map(|id| id.as_uuid().as_bytes().to_vec()),
@@ -801,16 +1088,13 @@ impl SshSession {
         action: &InputAction,
         observed_generation: Option<u64>,
     ) -> Result<(), SshSessionError> {
-        let transfer_epoch = {
-            let transfer = self
-                .zmodem
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if transfer.busy() {
-                return Err(SshSessionError::Backpressure);
-            }
-            transfer.input_epoch()
-        };
+        if self.zmodem.busy() {
+            return Err(SshSessionError::Backpressure);
+        }
+        let transfer_epoch = self.zmodem.input_epoch();
+        if self.zmodem.busy() {
+            return Err(SshSessionError::Backpressure);
+        }
         let epoch = self.connection_epoch.load(Ordering::Acquire);
         let minimum = self.input_generation.load(Ordering::Acquire);
         if !self.running()
@@ -818,11 +1102,7 @@ impl SshSession {
         {
             return Err(SshSessionError::Closed);
         }
-        let modes = self
-            .snapshots
-            .latest()
-            .map_or_else(TerminalModes::default, |frame| frame.terminal_modes);
-        let bytes = InputEncoder::encode(action, modes)?;
+        let bytes = self.snapshots.encode_input(action)?;
         if !bytes.is_empty() {
             self.commands
                 .try_send(Command::Input(epoch, transfer_epoch, bytes))
@@ -838,11 +1118,13 @@ impl SshSession {
         if !self.running() {
             return Err(SshSessionError::Closed);
         }
-        self.ingress
+        let ingress = self
+            .ingress
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-            .ok_or(SshSessionError::Closed)?
+            .clone()
+            .ok_or(SshSessionError::Closed)?;
+        ingress
             .resize_blocking(size)
             .map_err(|_| SshSessionError::Closed)?;
         self.commands
@@ -850,14 +1132,11 @@ impl SshSession {
             .map_err(|_| SshSessionError::Backpressure)
     }
     pub async fn close(&self) -> Result<(), SshSessionError> {
-        self.zmodem
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .disconnected();
         set_terminal_detail(&self.terminal_detail, "SSH session closed by user".into());
         self.stopped.store(true, Ordering::Release);
         self.reconnecting.store(false, Ordering::Release);
         self.closed.store(true, Ordering::Release);
+        self.writer_wake.notify_one();
         self.clipboard
             .handle(cshell_ipc::ClipboardOperation::Poll, &[], false);
         let reader = self
@@ -882,19 +1161,28 @@ impl SshSession {
         if let Some(task) = writer {
             let _ = task.await;
         }
-        let active = self.active_transport();
-        active.lease.release().await;
-        self.ingress
+        let trailing = disconnect_zmodem(&self.zmodem).await;
+        let ingress = self
+            .ingress
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        if let Some(pipeline) = self
+        if let Some(ingress) = ingress
+            && !trailing.is_empty()
+        {
+            let _ = submit_reader_output(&self.directory, &ingress, trailing).await;
+        }
+        let active = self.active_transport();
+        active.lease.release().await;
+        let pipeline = self
             .pipeline
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-        {
-            pipeline.shutdown()?;
+            .take();
+        if let Some(pipeline) = pipeline {
+            tokio::task::spawn_blocking(move || pipeline.shutdown())
+                .await
+                .map_err(SshSessionError::PipelineTask)??;
         }
         Ok(())
     }
@@ -920,6 +1208,7 @@ impl Drop for SshSession {
         self.stopped.store(true, Ordering::Release);
         self.reconnecting.store(false, Ordering::Release);
         self.closed.store(true, Ordering::Release);
+        self.writer_wake.notify_one();
         if let Some(task) = self
             .reader_task
             .get_mut()
@@ -937,6 +1226,10 @@ impl Drop for SshSession {
             task.abort();
         }
         self.ingress
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        self.pipeline
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
@@ -1040,6 +1333,421 @@ pub(crate) mod tests {
                 .await
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn idle_writer_wakes_immediately_for_terminal_responses_and_zmodem_and_prioritizes_input()
+    {
+        use super::{Command, next_writer_event};
+        let (sent, mut received) = tokio::sync::mpsc::channel(2);
+        let responses = crate::TerminalResponses::new(8);
+        let wake = std::sync::Arc::new(tokio::sync::Notify::new());
+        let mut zmodem_tick = tokio::time::interval(std::time::Duration::from_millis(10));
+        let mut clipboard_tick = tokio::time::interval(std::time::Duration::from_secs(60));
+        zmodem_tick.tick().await;
+        clipboard_tick.tick().await;
+
+        // 1) Parser-generated terminal response wakes idle writer immediately.
+        let responder = responses.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            responder.publish(vec![b"\x1b[1;1R".to_vec()]).unwrap();
+        });
+        let started = std::time::Instant::now();
+        let event = next_writer_event(
+            &mut received,
+            &responses,
+            &wake,
+            &mut zmodem_tick,
+            &mut clipboard_tick,
+            false,
+        )
+        .await;
+        assert!(matches!(event, Some(None)));
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        assert_eq!(responses.drain(), vec![b"\x1b[1;1R".to_vec()]);
+
+        // 2) ZMODEM wake signal wakes idle writer immediately.
+        let wake_sender = std::sync::Arc::clone(&wake);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            wake_sender.notify_one();
+        });
+        let started = std::time::Instant::now();
+        let event = next_writer_event(
+            &mut received,
+            &responses,
+            &wake,
+            &mut zmodem_tick,
+            &mut clipboard_tick,
+            false,
+        )
+        .await;
+        assert!(matches!(event, Some(None)));
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+
+        // 3) Queued user input still wins even when responses are already pending.
+        responses.publish(vec![b"\x1b[1;1R".to_vec()]).unwrap();
+        sent.send(Command::Input(1, 1, vec![3])).await.unwrap();
+        let event = next_writer_event(
+            &mut received,
+            &responses,
+            &wake,
+            &mut zmodem_tick,
+            &mut clipboard_tick,
+            false,
+        )
+        .await;
+        assert!(matches!(event, Some(Some(Command::Input(1, 1, bytes))) if bytes == [3]));
+    }
+
+    impl super::TerminalEventSource for tokio::sync::mpsc::Receiver<cshell_ssh::TerminalEvent> {
+        async fn next_event(&mut self) -> Option<cshell_ssh::TerminalEvent> {
+            self.recv().await
+        }
+    }
+
+    fn zmodem_header_bytes() -> Vec<u8> {
+        let mut receiver = zmodem2::Receiver::new().unwrap();
+        match receiver.poll() {
+            zmodem2::Action::WriteWire(bytes) => bytes.to_vec(),
+            other => panic!("expected ZMODEM header wire bytes, got {other:?}"),
+        }
+    }
+
+    fn read_journal_bytes(path: &std::path::Path) -> Vec<u8> {
+        cshell_output_store::scan(path, false)
+            .unwrap()
+            .records
+            .into_iter()
+            .flat_map(|record| record.payload)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn slow_zmodem_lock_never_stalls_other_tokio_tasks_and_preserves_reader_order() {
+        use super::{ZmodemShared, directory, drive_ssh_reader_stream};
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("r5-backpressure.csjr");
+        let pipeline =
+            crate::TerminalPipeline::spawn(&journal, TerminalSize::cells(24, 80), 8).unwrap();
+        let ingress = pipeline.ingress().unwrap();
+        let zmodem = Arc::new(ZmodemShared::default());
+        let header = zmodem_header_bytes();
+        zmodem.with_lock(|transfer| {
+            assert!(transfer.incoming(&header).is_empty());
+            assert!(transfer.incoming(&vec![b'x'; 260 * 1024]).is_empty());
+        });
+        assert!(zmodem.buffered_bytes() >= 256 * 1024);
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let writer_wake = Arc::new(tokio::sync::Notify::new());
+        let tail_wake = Arc::new(tokio::sync::Notify::new());
+        let tracker = Arc::new(Mutex::new(directory::DirectoryTracker::default()));
+        let detail = Arc::new(Mutex::new(String::new()));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let closed = Arc::new(AtomicBool::new(false));
+
+        let reader_zmodem = Arc::clone(&zmodem);
+        let reader_wake = Arc::clone(&writer_wake);
+        let reader_tail = Arc::clone(&tail_wake);
+        let reader_tracker = Arc::clone(&tracker);
+        let reader_detail = Arc::clone(&detail);
+        let reader_stopped = Arc::clone(&stopped);
+        let reader_closed = Arc::clone(&closed);
+        let reader_task = tokio::spawn(async move {
+            drive_ssh_reader_stream(
+                &mut rx,
+                &reader_zmodem,
+                &reader_wake,
+                &reader_tail,
+                &reader_tracker,
+                &ingress,
+                &reader_detail,
+                &reader_stopped,
+                &reader_closed,
+            )
+            .await
+        });
+
+        // 1) Hold ZMODEM mutex across packet arrival (simulating pump/sync_all);
+        // neither packet handling nor status inspection may stall Tokio.
+        let lock_acquired = Arc::new(tokio::sync::Notify::new());
+        let blocker1 = {
+            let holder = Arc::clone(&zmodem);
+            let acquired = Arc::clone(&lock_acquired);
+            tokio::task::spawn_blocking(move || {
+                let _guard = holder
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                acquired.notify_one();
+                std::thread::sleep(Duration::from_millis(180));
+            })
+        };
+        lock_acquired.notified().await;
+        tx.send(cshell_ssh::TerminalEvent::Data {
+            stream: cshell_ssh::TerminalDataStream::Stdout,
+            data: vec![b'y'; 16],
+        })
+        .await
+        .unwrap();
+        tokio::task::yield_now().await;
+        assert_eq!(zmodem.status().unwrap().state, 1);
+
+        let t1 = Instant::now();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            t1.elapsed() < Duration::from_millis(100),
+            "Tokio timer stalled while reader waited on ZMODEM packet lock: {:?}",
+            t1.elapsed()
+        );
+        blocker1.await.unwrap();
+
+        // 2) Reader is now spinning inside the >= 256 KiB backpressure branch.
+        // Hold the ZMODEM mutex again and verify the backpressure loop stays lock-free.
+        let lock_acquired2 = Arc::new(tokio::sync::Notify::new());
+        let blocker2 = {
+            let holder = Arc::clone(&zmodem);
+            let acquired = Arc::clone(&lock_acquired2);
+            tokio::task::spawn_blocking(move || {
+                let _guard = holder
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                acquired.notify_one();
+                std::thread::sleep(Duration::from_millis(180));
+            })
+        };
+        lock_acquired2.notified().await;
+        let t2 = Instant::now();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            t2.elapsed() < Duration::from_millis(100),
+            "Tokio timer stalled inside ZMODEM backpressure check: {:?}",
+            t2.elapsed()
+        );
+        blocker2.await.unwrap();
+        zmodem.with_lock(crate::zmodem::Transfer::drain_incoming_for_test);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        // 3) Hold the ZMODEM mutex across disconnect cleanup and verify Tokio stays responsive.
+        let lock_acquired3 = Arc::new(tokio::sync::Notify::new());
+        let blocker3 = {
+            let holder = Arc::clone(&zmodem);
+            let acquired = Arc::clone(&lock_acquired3);
+            tokio::task::spawn_blocking(move || {
+                let _guard = holder
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                acquired.notify_one();
+                std::thread::sleep(Duration::from_millis(180));
+            })
+        };
+        lock_acquired3.notified().await;
+        tx.send(cshell_ssh::TerminalEvent::Closed).await.unwrap();
+        tokio::task::yield_now().await;
+        let t3 = Instant::now();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            t3.elapsed() < Duration::from_millis(100),
+            "Tokio timer stalled inside ZMODEM disconnect cleanup: {:?}",
+            t3.elapsed()
+        );
+        blocker3.await.unwrap();
+        reader_task.await.unwrap();
+        pipeline.shutdown().unwrap();
+    }
+
+    #[tokio::test]
+    async fn zmodem_staged_tail_and_candidate_never_reorder_behind_subsequent_ssh_packets() {
+        use super::{ZmodemShared, directory, drive_ssh_reader_stream};
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        // Case A: timed-out candidate '*' staged by writer, paused before wake while next packet arrives.
+        let dir = tempfile::tempdir().unwrap();
+        let journal_a = dir.path().join("r10-candidate.csjr");
+        let pipeline_a =
+            crate::TerminalPipeline::spawn(&journal_a, TerminalSize::cells(24, 80), 8).unwrap();
+        let ingress_a = pipeline_a.ingress().unwrap();
+        let zmodem_a = Arc::new(ZmodemShared::default());
+        let (tx_a, mut rx_a) = tokio::sync::mpsc::channel(16);
+        let writer_wake_a = Arc::new(tokio::sync::Notify::new());
+        let tail_wake_a = Arc::new(tokio::sync::Notify::new());
+        let reader_a = {
+            let zmodem = Arc::clone(&zmodem_a);
+            let wake = Arc::clone(&writer_wake_a);
+            let tail = Arc::clone(&tail_wake_a);
+            let tracker = Arc::new(Mutex::new(directory::DirectoryTracker::default()));
+            let detail = Arc::new(Mutex::new(String::new()));
+            let stopped = Arc::new(AtomicBool::new(false));
+            let closed = Arc::new(AtomicBool::new(false));
+            tokio::spawn(async move {
+                drive_ssh_reader_stream(
+                    &mut rx_a, &zmodem, &wake, &tail, &tracker, &ingress_a, &detail, &stopped,
+                    &closed,
+                )
+                .await
+            })
+        };
+
+        tx_a.send(cshell_ssh::TerminalEvent::Data {
+            stream: cshell_ssh::TerminalDataStream::Stdout,
+            data: b"alpha*".to_vec(),
+        })
+        .await
+        .unwrap();
+        while !zmodem_a.needs_service() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        // Writer stages timed-out '*' and pauses before notifying reader; next SSH packet arrives first.
+        assert!(zmodem_a.with_lock(|transfer| {
+            transfer.expire_candidate_for_test();
+            transfer.stage_terminal_output()
+        }));
+        tx_a.send(cshell_ssh::TerminalEvent::Data {
+            stream: cshell_ssh::TerminalDataStream::Stdout,
+            data: b"beta\n".to_vec(),
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        tail_wake_a.notify_one();
+        tx_a.send(cshell_ssh::TerminalEvent::ExitStatus(0))
+            .await
+            .unwrap();
+        tx_a.send(cshell_ssh::TerminalEvent::Closed).await.unwrap();
+        reader_a.await.unwrap();
+        pipeline_a.shutdown().unwrap();
+        assert_eq!(read_journal_bytes(&journal_a), b"alpha*beta\n");
+
+        // Case B: completed ZMODEM transfer tail staged by writer, paused before wake while next packet arrives.
+        let journal_b = dir.path().join("r10-tail.csjr");
+        let pipeline_b =
+            crate::TerminalPipeline::spawn(&journal_b, TerminalSize::cells(24, 80), 8).unwrap();
+        let ingress_b = pipeline_b.ingress().unwrap();
+        let zmodem_b = Arc::new(ZmodemShared::default());
+        assert!(zmodem_b.with_lock(|transfer| {
+            transfer.seed_completed_tail_for_test(b"OO\r\nprompt$ ");
+            transfer.stage_terminal_output()
+        }));
+        let (tx_b, mut rx_b) = tokio::sync::mpsc::channel(16);
+        let writer_wake_b = Arc::new(tokio::sync::Notify::new());
+        let tail_wake_b = Arc::new(tokio::sync::Notify::new());
+        tx_b.send(cshell_ssh::TerminalEvent::Data {
+            stream: cshell_ssh::TerminalDataStream::Stdout,
+            data: b"cmd\n".to_vec(),
+        })
+        .await
+        .unwrap();
+        tx_b.send(cshell_ssh::TerminalEvent::ExitStatus(0))
+            .await
+            .unwrap();
+        tx_b.send(cshell_ssh::TerminalEvent::Closed).await.unwrap();
+        let tracker_b = Arc::new(Mutex::new(directory::DirectoryTracker::default()));
+        let detail_b = Arc::new(Mutex::new(String::new()));
+        let stopped_b = Arc::new(AtomicBool::new(false));
+        let closed_b = Arc::new(AtomicBool::new(false));
+        drive_ssh_reader_stream(
+            &mut rx_b,
+            &zmodem_b,
+            &writer_wake_b,
+            &tail_wake_b,
+            &tracker_b,
+            &ingress_b,
+            &detail_b,
+            &stopped_b,
+            &closed_b,
+        )
+        .await;
+        pipeline_b.shutdown().unwrap();
+        assert_eq!(read_journal_bytes(&journal_b), b"\r\nprompt$ cmd\n");
+    }
+
+    #[tokio::test]
+    async fn immediate_ssh_disconnect_flushes_trailing_asterisk_but_withholds_zmodem_protocol() {
+        use super::{ZmodemShared, directory, drive_ssh_reader_stream};
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{Arc, Mutex};
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // Ordinary output ending in '*' followed immediately by exit + close must retain '*'.
+        let journal_ordinary = dir.path().join("r11-ordinary.csjr");
+        let pipeline_ordinary =
+            crate::TerminalPipeline::spawn(&journal_ordinary, TerminalSize::cells(24, 80), 8)
+                .unwrap();
+        let ingress_ordinary = pipeline_ordinary.ingress().unwrap();
+        let zmodem_ordinary = Arc::new(ZmodemShared::default());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        tx.send(cshell_ssh::TerminalEvent::Data {
+            stream: cshell_ssh::TerminalDataStream::Stdout,
+            data: b"done*".to_vec(),
+        })
+        .await
+        .unwrap();
+        tx.send(cshell_ssh::TerminalEvent::ExitStatus(0))
+            .await
+            .unwrap();
+        tx.send(cshell_ssh::TerminalEvent::Closed).await.unwrap();
+        drive_ssh_reader_stream(
+            &mut rx,
+            &zmodem_ordinary,
+            &Arc::new(tokio::sync::Notify::new()),
+            &Arc::new(tokio::sync::Notify::new()),
+            &Arc::new(Mutex::new(directory::DirectoryTracker::default())),
+            &ingress_ordinary,
+            &Arc::new(Mutex::new(String::new())),
+            &Arc::new(AtomicBool::new(false)),
+            &Arc::new(AtomicBool::new(false)),
+        )
+        .await;
+        pipeline_ordinary.shutdown().unwrap();
+        assert_eq!(read_journal_bytes(&journal_ordinary), b"done*");
+
+        // Recognized ZMODEM protocol header followed immediately by close must never enter the journal.
+        let journal_protocol = dir.path().join("r11-protocol.csjr");
+        let pipeline_protocol =
+            crate::TerminalPipeline::spawn(&journal_protocol, TerminalSize::cells(24, 80), 8)
+                .unwrap();
+        let ingress_protocol = pipeline_protocol.ingress().unwrap();
+        let zmodem_protocol = Arc::new(ZmodemShared::default());
+        let (tx_p, mut rx_p) = tokio::sync::mpsc::channel(8);
+        tx_p.send(cshell_ssh::TerminalEvent::Data {
+            stream: cshell_ssh::TerminalDataStream::Stdout,
+            data: zmodem_header_bytes(),
+        })
+        .await
+        .unwrap();
+        tx_p.send(cshell_ssh::TerminalEvent::Data {
+            stream: cshell_ssh::TerminalDataStream::Stdout,
+            data: b"binary-zmodem-payload".to_vec(),
+        })
+        .await
+        .unwrap();
+        tx_p.send(cshell_ssh::TerminalEvent::Closed).await.unwrap();
+        drive_ssh_reader_stream(
+            &mut rx_p,
+            &zmodem_protocol,
+            &Arc::new(tokio::sync::Notify::new()),
+            &Arc::new(tokio::sync::Notify::new()),
+            &Arc::new(Mutex::new(directory::DirectoryTracker::default())),
+            &ingress_protocol,
+            &Arc::new(Mutex::new(String::new())),
+            &Arc::new(AtomicBool::new(false)),
+            &Arc::new(AtomicBool::new(false)),
+        )
+        .await;
+        pipeline_protocol.shutdown().unwrap();
+        assert!(read_journal_bytes(&journal_protocol).is_empty());
+        assert_eq!(zmodem_protocol.status().unwrap().state, 5);
     }
     use cshell_domain::{InputAction, ProfileId, SessionId, TerminalSize};
     use cshell_ssh::KnownHostsVerifier;
@@ -1329,7 +2037,9 @@ pub(crate) mod tests {
                 use sha2::Digest;
                 let mut state = self.sftp_state.lock().unwrap();
                 if state.checksum_exec {
-                    if let Some(path) = command
+                    if command == "LC_ALL=C printf '%s' 'CSHELL_POSIX_'\\''SHELL_OK'" {
+                        Some(b"CSHELL_POSIX_'SHELL_OK".to_vec())
+                    } else if let Some(path) = command
                         .strip_prefix("LC_ALL=C cat -- '")
                         .and_then(|v| v.strip_suffix('\''))
                     {
@@ -3057,6 +3767,139 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn user_initiated_ssh_close_flushes_trailing_asterisk_but_withholds_zmodem_protocol() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Part 1: Ordinary output ending in an unconfirmed 4-byte ZMODEM prefix (`**\x18B`,
+        // held for 2s before timeout) must be flushed to the journal when the user initiates
+        // SshSession::close() prior to timeout expiry.
+        {
+            let key = PrivateKey::random(&mut rng(), Algorithm::Ed25519).unwrap();
+            let public = key.public_key().to_openssh().unwrap();
+            let mut config = russh::server::Config::default();
+            config.keys.push(key);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let running = russh::server::run_stream(
+                    Arc::new(config),
+                    stream,
+                    EchoServer {
+                        zmodem_greeting: Some(b"done**\x18B".to_vec()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+                let _ = running.await;
+            });
+            let verifier = KnownHostsVerifier::parse(
+                &format!("[127.0.0.1]:{} {public}\n", address.port()),
+                "127.0.0.1",
+                address.port(),
+            )
+            .unwrap();
+            let journal = dir.path().join("close-ordinary.csjr");
+            let session = SshSession::connect(
+                SessionId::new(),
+                "close-ordinary".into(),
+                SshConnect {
+                    username: "cshell".into(),
+                    verifier,
+                    authentication: super::SshAuthentication::Password("phase1".into()),
+                },
+                TerminalSize::cells(24, 80),
+                &journal,
+                16,
+            )
+            .await
+            .unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let has_candidate = session.zmodem.with_lock(|t| t.needs_service());
+                    let snapshot_text = session
+                        .snapshots
+                        .latest()
+                        .map(|frame| frame.cells.iter().map(|c| c.character).collect::<String>());
+                    if has_candidate
+                        && snapshot_text
+                            .as_deref()
+                            .is_some_and(|text| text.contains("done") && !text.contains("**"))
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                }
+            })
+            .await
+            .unwrap();
+            // Close immediately while `**\x18B` is still staged inside the ZMODEM candidate buffer.
+            session.close().await.unwrap();
+            server.abort();
+            assert_eq!(read_journal_bytes(&journal), b"done**\x18B");
+        }
+
+        // Part 2: Recognized ZMODEM protocol header must remain withheld on SshSession::close().
+        {
+            let key = PrivateKey::random(&mut rng(), Algorithm::Ed25519).unwrap();
+            let public = key.public_key().to_openssh().unwrap();
+            let mut config = russh::server::Config::default();
+            config.keys.push(key);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let running = russh::server::run_stream(
+                    Arc::new(config),
+                    stream,
+                    EchoServer {
+                        zmodem_greeting: Some(zmodem_header_bytes()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+                let _ = running.await;
+            });
+            let verifier = KnownHostsVerifier::parse(
+                &format!("[127.0.0.1]:{} {public}\n", address.port()),
+                "127.0.0.1",
+                address.port(),
+            )
+            .unwrap();
+            let journal = dir.path().join("close-zmodem.csjr");
+            let session = SshSession::connect(
+                SessionId::new(),
+                "close-zmodem".into(),
+                SshConnect {
+                    username: "cshell".into(),
+                    verifier,
+                    authentication: super::SshAuthentication::Password("phase1".into()),
+                },
+                TerminalSize::cells(24, 80),
+                &journal,
+                16,
+            )
+            .await
+            .unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    if session.zmodem_status().is_some() {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                }
+            })
+            .await
+            .unwrap();
+            session.close().await.unwrap();
+            server.abort();
+            assert!(read_journal_bytes(&journal).is_empty());
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn strict_host_key_password_input_snapshot_and_close() {
         let key = PrivateKey::random(&mut rng(), Algorithm::Ed25519).unwrap();
         let public = key.public_key().to_openssh().unwrap();
@@ -3494,6 +4337,7 @@ pub(crate) mod tests {
                             connection_diagnostics: false,
                             source_ssh_session_id: None,
                             local_launch: None,
+                            local_shell_program: None,
                             rows: 24,
                             cols: 80,
                             profile_id: Some(profile_id.as_uuid().as_bytes().to_vec()),
@@ -3649,6 +4493,7 @@ pub(crate) mod tests {
                 connection_diagnostics: false,
                 source_ssh_session_id: None,
                 local_launch: None,
+                local_shell_program: None,
                 rows: 24,
                 cols: 80,
                 profile_id: Some(profile_id.as_uuid().as_bytes().to_vec()),

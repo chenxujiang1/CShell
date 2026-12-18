@@ -370,7 +370,7 @@ fn new_ssh_password_accepts_input_and_is_included_in_save() {
                 ..Default::default()
             },
             |ui| {
-                draw_profile_page(ui, draft, &catalog, &[], None, 1);
+                draw_profile_page(ui, draft, &catalog, &[], None, None, 1);
                 command = draw_profile_actions(ui, draft, &catalog).0;
             },
         );
@@ -1132,4 +1132,270 @@ fn saved_jump_policy_is_editable_and_connection_options_do_not_mutate_saved_poli
             .jump_reuse_policy,
         cshell_domain::JumpReusePolicy::OnlyExisting
     );
+}
+
+#[test]
+fn new_local_profile_prefills_discovered_shell_reports_chinese_errors_and_saves_and_opens() {
+    let mut panel = ProfilePanel::default();
+    let shells = vec![
+        cshell_ipc::LocalShellData {
+            name: "PowerShell 7".into(),
+            program: "C:\\Program Files\\PowerShell\\7\\pwsh.exe".into(),
+            args: vec![],
+        },
+        cshell_ipc::LocalShellData {
+            name: "Command Prompt".into(),
+            program: "C:\\Windows\\System32\\cmd.exe".into(),
+            args: vec![],
+        },
+    ];
+    panel.local_shells = shells.clone();
+    panel.set_preferred_local_shell(Some(shells[1].program.clone()));
+    panel.catalog = Some(DesktopProfileCatalog {
+        revision: 1,
+        defaults: Default::default(),
+        folders: vec![],
+        profiles: vec![],
+        ssh_connections: vec![],
+        local_connections: vec![],
+        themes: vec![],
+    });
+
+    panel.open_new_local_profile();
+    let draft = panel.profile_draft.as_ref().expect("local profile draft");
+    assert_eq!(draft.record.kind, ProfileKind::Local);
+    assert_eq!(draft.record.name, "Command Prompt");
+    assert_eq!(draft.local.program, shells[1].program);
+    assert!(draft.local.record(draft.record.id).is_ok());
+
+    // Field-specific Chinese validation errors replace generic English messages.
+    let id = draft.record.id;
+    let empty_program = LocalDraft::from_connection(None).record(id).unwrap_err();
+    assert!(
+        empty_program.contains("程序路径"),
+        "expected Chinese program error, got: {empty_program}"
+    );
+    let mut missing_cwd = LocalDraft::from_connection(None);
+    missing_cwd.program = shells[0].program.clone();
+    missing_cwd.cwd_kind = 2;
+    let cwd_err = missing_cwd.record(id).unwrap_err();
+    assert!(
+        cwd_err.contains("工作目录"),
+        "expected Chinese cwd error, got: {cwd_err}"
+    );
+    let mut reserved_env = LocalDraft::from_connection(None);
+    reserved_env.program = shells[0].program.clone();
+    reserved_env.env.push(("CSHELL_SECRET".into(), "1".into()));
+    let env_err = reserved_env.record(id).unwrap_err();
+    assert!(
+        env_err.contains("CSHELL_"),
+        "expected Chinese reserved env error, got: {env_err}"
+    );
+
+    // Clicking "保存并打开" submits Apply and schedules automatic open once saved catalog syncs.
+    let context = context();
+    for _ in 0..3 {
+        login_page_frame(&context, &mut panel, vec![]);
+    }
+    let command = login_page_click(&context, &mut panel, "保存并打开").expect("save and open");
+    let ProfileClientCommand::Apply { changes, .. } = command else {
+        panic!("expected Apply command");
+    };
+    let saved_profile = changes
+        .iter()
+        .find_map(|c| match &c.change {
+            Some(profile_change::Change::UpsertProfile(data)) => {
+                Some(ProfileRecord::try_from(data.clone()).unwrap())
+            }
+            _ => None,
+        })
+        .expect("saved local profile");
+    let saved_local = changes
+        .iter()
+        .find_map(|c| match &c.change {
+            Some(profile_change::Change::UpsertLocalConnection(data)) => {
+                Some(LocalConnectionRecord::try_from(data.clone()).unwrap())
+            }
+            _ => None,
+        })
+        .expect("saved local connection");
+    assert_eq!(saved_profile.id, id);
+    assert_eq!(saved_local.program, shells[1].program);
+
+    let mut next_catalog = panel.catalog.clone().unwrap();
+    next_catalog.revision = 2;
+    next_catalog.profiles.push(saved_profile);
+    next_catalog.local_connections.push(saved_local);
+    panel.sync(&DesktopProfileView {
+        generation: panel.seen_generation + 1,
+        save_sequence: 1,
+        last_save_succeeded: true,
+        catalog: Some(next_catalog),
+        local_shells: shells,
+        status: "配置已保存".into(),
+        ..Default::default()
+    });
+    assert_eq!(panel.take_ready_to_open(), Some(id));
+}
+
+#[test]
+fn ssh_save_and_open_waits_for_credential_persistence_and_aborts_on_credential_error() {
+    let mut panel = ProfilePanel::default();
+    panel.catalog = Some(DesktopProfileCatalog {
+        revision: 1,
+        defaults: Default::default(),
+        folders: vec![],
+        profiles: vec![],
+        ssh_connections: vec![],
+        local_connections: vec![],
+        themes: vec![],
+    });
+    let context = context();
+
+    // Case 1: SSH password save-and-open must NOT fire on intermediate catalog publish,
+    // and fires once SetPassword succeeds.
+    panel.open_new_ssh_profile();
+    let draft = panel.profile_draft.as_mut().expect("ssh draft");
+    let first_id = draft.record.id;
+    draft.record.name = "prod-ssh".into();
+    draft.ssh_host = "10.0.0.10".into();
+    draft.ssh_username = "deploy".into();
+    draft.auth_method = cshell_domain::SshAuthMethod::Password;
+    draft.password = "super-secret".into();
+
+    for _ in 0..3 {
+        login_page_frame(&context, &mut panel, vec![]);
+    }
+    let command = login_page_click(&context, &mut panel, "保存并打开").expect("save and open");
+    let ProfileClientCommand::ApplyWithPassword {
+        changes,
+        profile_id,
+        password,
+        ..
+    } = command
+    else {
+        panic!("expected ApplyWithPassword command");
+    };
+    assert_eq!(profile_id, first_id);
+    assert_eq!(password.as_slice(), b"super-secret");
+    let saved_profile = changes
+        .iter()
+        .find_map(|c| match &c.change {
+            Some(profile_change::Change::UpsertProfile(data)) => {
+                Some(ProfileRecord::try_from(data.clone()).unwrap())
+            }
+            _ => None,
+        })
+        .expect("saved ssh profile");
+    let saved_ssh = changes
+        .iter()
+        .find_map(|c| match &c.change {
+            Some(profile_change::Change::UpsertSshConnection(data)) => {
+                Some(SshConnectionRecord::try_from(data.clone()).unwrap())
+            }
+            _ => None,
+        })
+        .expect("saved ssh connection");
+
+    // Intermediate catalog revision bump while SetPassword is still in flight.
+    let mut next_catalog = panel.catalog.clone().unwrap();
+    next_catalog.revision = 2;
+    next_catalog.profiles.push(saved_profile);
+    next_catalog.ssh_connections.push(saved_ssh);
+    panel.sync(&DesktopProfileView {
+        generation: panel.seen_generation + 1,
+        save_sequence: 0,
+        last_save_succeeded: false,
+        credential_pending: true,
+        catalog: Some(next_catalog.clone()),
+        status: "正在保存密码…".into(),
+        ..Default::default()
+    });
+    assert_eq!(
+        panel.take_ready_to_open(),
+        None,
+        "SSH profile must not auto-open before SetPassword finishes"
+    );
+
+    // SetPassword succeeds -> save_sequence advances and credential_pending clears.
+    panel.sync(&DesktopProfileView {
+        generation: panel.seen_generation + 1,
+        save_sequence: 1,
+        last_save_succeeded: true,
+        credential_pending: false,
+        catalog: Some(next_catalog.clone()),
+        status: "密码已保存".into(),
+        ..Default::default()
+    });
+    assert_eq!(panel.take_ready_to_open(), Some(first_id));
+    assert_eq!(panel.take_ready_to_open(), None);
+
+    // Case 2: If SetPassword fails after catalog publish, auto-open must be cancelled and error kept.
+    panel.open_new_ssh_profile();
+    let draft = panel.profile_draft.as_mut().expect("second ssh draft");
+    let second_id = draft.record.id;
+    draft.record.name = "staging-ssh".into();
+    draft.ssh_host = "10.0.0.11".into();
+    draft.ssh_username = "deploy".into();
+    draft.auth_method = cshell_domain::SshAuthMethod::Password;
+    draft.password = "vault-locked-secret".into();
+    for _ in 0..3 {
+        login_page_frame(&context, &mut panel, vec![]);
+    }
+    let command = login_page_click(&context, &mut panel, "保存并打开").expect("second save");
+    let ProfileClientCommand::ApplyWithPassword {
+        changes,
+        profile_id,
+        ..
+    } = command
+    else {
+        panic!("expected ApplyWithPassword command");
+    };
+    assert_eq!(profile_id, second_id);
+    let saved_profile = changes
+        .iter()
+        .find_map(|c| match &c.change {
+            Some(profile_change::Change::UpsertProfile(data)) => {
+                Some(ProfileRecord::try_from(data.clone()).unwrap())
+            }
+            _ => None,
+        })
+        .expect("second saved ssh profile");
+    let saved_ssh = changes
+        .iter()
+        .find_map(|c| match &c.change {
+            Some(profile_change::Change::UpsertSshConnection(data)) => {
+                Some(SshConnectionRecord::try_from(data.clone()).unwrap())
+            }
+            _ => None,
+        })
+        .expect("second saved ssh connection");
+    next_catalog.revision = 3;
+    next_catalog.profiles.push(saved_profile);
+    next_catalog.ssh_connections.push(saved_ssh);
+
+    // Intermediate catalog publish: still waiting.
+    panel.sync(&DesktopProfileView {
+        generation: panel.seen_generation + 1,
+        save_sequence: 1,
+        last_save_succeeded: true,
+        credential_pending: true,
+        catalog: Some(next_catalog.clone()),
+        status: "正在保存密码…".into(),
+        ..Default::default()
+    });
+    assert_eq!(panel.take_ready_to_open(), None);
+
+    // SetPassword fails: must clear pending open and surface the vault error.
+    panel.sync(&DesktopProfileView {
+        generation: panel.seen_generation + 1,
+        save_sequence: 2,
+        last_save_succeeded: false,
+        credential_pending: false,
+        catalog: Some(next_catalog),
+        error: Some("凭据库未解锁".into()),
+        ..Default::default()
+    });
+    assert_eq!(panel.take_ready_to_open(), None);
+    assert_eq!(panel.error.as_deref(), Some("凭据库未解锁"));
 }

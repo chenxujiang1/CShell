@@ -283,6 +283,18 @@ impl SshConnection {
             let Some(path) = file_checksum::quote_path(path) else {
                 return false;
             };
+            if peer
+                .read(
+                    file_checksum::POSIX_SHELL_PROBE_COMMAND,
+                    Duration::from_secs(3),
+                    1024,
+                )
+                .await
+                .as_deref()
+                != Some(file_checksum::POSIX_SHELL_PROBE_EXPECTED)
+            {
+                return false;
+            }
             return peer
                 .read(
                     &format!("LC_ALL=C cat -- {path}"),
