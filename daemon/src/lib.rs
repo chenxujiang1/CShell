@@ -662,9 +662,11 @@ impl LatestSnapshot {
         Arc::new(SnapshotActivity(Arc::clone(&self.subscribers)))
     }
     fn publication_interval(&self) -> Duration {
-        // Reserve part of a 16.7 ms interactive frame for IPC and GPU completion.
-        // Consumers still poll at display cadence and coalesce generations.
-        Duration::from_millis(if self.has_subscribers() { 8 } else { 100 })
+        // Reserve enough of a 16.7 ms interactive frame (and 25 ms software-fallback
+        // frame) for IPC and GPU completion even when a reply arrives split across
+        // consecutive SSH/PTY reads. Consumers still poll at display cadence and
+        // coalesce generations.
+        Duration::from_millis(if self.has_subscribers() { 4 } else { 100 })
     }
     fn has_subscribers(&self) -> bool {
         self.subscribers.load(Ordering::Relaxed) > 0
@@ -874,6 +876,7 @@ impl TerminalPipeline {
                 let mut publish_at = Instant::now();
                 let mut dirty = false;
                 let mut last_output: Option<Instant> = None;
+                let mut pending_message: Option<PipelineMessage> = None;
                 let mut scheduling = foreground_scheduling::ForegroundScheduling::default();
                 loop {
                     scheduling.update(
@@ -883,68 +886,72 @@ impl TerminalPipeline {
                     );
                     let interval = worker_latest.publication_interval();
                     publish_at = publish_at.min(Instant::now() + interval);
-                    let mut wait = if dirty {
-                        publish_at.saturating_duration_since(Instant::now())
+                    let message = if let Some(queued) = pending_message.take() {
+                        queued
                     } else {
-                        Duration::from_millis(100)
-                    };
-                    if let Some(deadline) = terminal
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .synchronized_output_deadline()
-                    {
-                        wait = wait.min(deadline.saturating_duration_since(Instant::now()));
-                    }
-                    let message = match receiver.recv_timeout(wait) {
-                        Ok(message) => message,
-                        Err(mpsc::RecvTimeoutError::Timeout) => {
-                            terminal_resources::refresh_history();
-                            let (pending_responses, snapshot) = {
-                                let mut terminal = terminal
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                let pending_responses = terminal
-                                    .flush_expired_synchronized_output(Instant::now())
-                                    .map(|delta| {
-                                        dirty = true;
-                                        delta.terminal_responses
-                                    })
-                                    .unwrap_or_default();
-                                let snapshot = if dirty {
-                                    dirty = false;
-                                    publish_at = Instant::now() + interval;
-                                    Some(terminal.snapshot())
-                                } else {
-                                    None
-                                };
-                                (pending_responses, snapshot)
-                            };
-                            worker_responses.publish(pending_responses)?;
-                            if let Some(snapshot) = snapshot {
-                                worker_latest.publish(snapshot);
-                            }
-                            continue;
+                        let mut wait = if dirty {
+                            publish_at.saturating_duration_since(Instant::now())
+                        } else {
+                            Duration::from_millis(100)
+                        };
+                        if let Some(deadline) = terminal
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .synchronized_output_deadline()
+                        {
+                            wait = wait.min(deadline.saturating_duration_since(Instant::now()));
                         }
-                        Err(mpsc::RecvTimeoutError::Disconnected) => {
-                            let (pending_responses, snapshot) = {
-                                let mut terminal = terminal
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                let pending_responses = terminal
-                                    .finish_synchronized_output()
-                                    .map(|delta| {
-                                        dirty = true;
-                                        delta.terminal_responses
-                                    })
-                                    .unwrap_or_default();
-                                let snapshot = dirty.then(|| terminal.snapshot());
-                                (pending_responses, snapshot)
-                            };
-                            worker_responses.publish(pending_responses)?;
-                            if let Some(snapshot) = snapshot {
-                                worker_latest.publish(snapshot);
+                        match receiver.recv_timeout(wait) {
+                            Ok(message) => message,
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                terminal_resources::refresh_history();
+                                let (pending_responses, snapshot) = {
+                                    let mut terminal = terminal
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    let pending_responses = terminal
+                                        .flush_expired_synchronized_output(Instant::now())
+                                        .map(|delta| {
+                                            dirty = true;
+                                            delta.terminal_responses
+                                        })
+                                        .unwrap_or_default();
+                                    let snapshot = if dirty {
+                                        dirty = false;
+                                        publish_at = Instant::now() + interval;
+                                        Some(terminal.snapshot())
+                                    } else {
+                                        None
+                                    };
+                                    (pending_responses, snapshot)
+                                };
+                                worker_responses.publish(pending_responses)?;
+                                if let Some(snapshot) = snapshot {
+                                    worker_latest.publish(snapshot);
+                                }
+                                continue;
                             }
-                            break;
+                            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                                let (pending_responses, snapshot) = {
+                                    let mut terminal = terminal
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    let pending_responses = terminal
+                                        .finish_synchronized_output()
+                                        .map(|delta| {
+                                            dirty = true;
+                                            delta.terminal_responses
+                                        })
+                                        .unwrap_or_default();
+                                    let snapshot = dirty.then(|| terminal.snapshot());
+                                    (pending_responses, snapshot)
+                                };
+                                worker_responses.publish(pending_responses)?;
+                                if let Some(snapshot) = snapshot {
+                                    worker_latest.publish(snapshot);
+                                }
+                                break;
+                            }
                         }
                     };
                     terminal_resources::refresh_history();
@@ -952,35 +959,58 @@ impl TerminalPipeline {
                         PipelineMessage::Output(bytes, _permit) => {
                             last_output = Some(Instant::now());
                             scheduling.update(worker_latest.has_subscribers());
-                            let byte_count = bytes.len();
-                            if let (Some(journal), Some(timing)) = (&mut journal, &mut timing) {
-                                let sequence = journal.line_index().record_count();
-                                timing.append(sequence, capture_size.rows, capture_size.cols)?;
-                                journal.append(&bytes)?;
+                            let mut batch = vec![(bytes, _permit)];
+                            let mut batch_bytes = batch[0].0.len();
+                            while batch.len() < 16 && batch_bytes < 64 * 1024 {
+                                match receiver.try_recv() {
+                                    Ok(PipelineMessage::Output(more, permit)) => {
+                                        batch_bytes = batch_bytes.saturating_add(more.len());
+                                        batch.push((more, permit));
+                                    }
+                                    Ok(other) => {
+                                        pending_message = Some(other);
+                                        break;
+                                    }
+                                    Err(_) => break,
+                                }
                             }
-                            if let (Some(inbox), Some(observer)) = (&clipboard, &mut observer) {
-                                observer.feed(&bytes, inbox);
+                            let mut pending_responses = Vec::new();
+                            for (chunk, _permit) in &batch {
+                                if let (Some(journal), Some(timing)) = (&mut journal, &mut timing) {
+                                    let sequence = journal.line_index().record_count();
+                                    timing.append(
+                                        sequence,
+                                        capture_size.rows,
+                                        capture_size.cols,
+                                    )?;
+                                    journal.append(chunk)?;
+                                }
+                                if let (Some(inbox), Some(observer)) = (&clipboard, &mut observer) {
+                                    observer.feed(chunk, inbox);
+                                }
                             }
-                            let (pending_responses, snapshot) = {
+                            let snapshot = {
                                 let mut terminal = terminal
                                     .lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                let delta = terminal.feed(&bytes);
-                                dirty = true;
-                                let snapshot = if Instant::now() >= publish_at {
+                                for (chunk, _permit) in &batch {
+                                    let delta = terminal.feed(chunk);
+                                    pending_responses.extend(delta.terminal_responses);
+                                    dirty = true;
+                                }
+                                if Instant::now() >= publish_at {
                                     dirty = false;
                                     publish_at = Instant::now() + interval;
                                     Some(terminal.snapshot())
                                 } else {
                                     None
-                                };
-                                (delta.terminal_responses, snapshot)
+                                }
                             };
                             worker_responses.publish(pending_responses)?;
                             if let Some(snapshot) = snapshot {
                                 worker_latest.publish(snapshot);
                             }
-                            worker_telemetry.finish_output(byte_count);
+                            worker_telemetry.finish_output(batch_bytes);
                         }
                         PipelineMessage::Resize(size) => {
                             capture_size = size;
